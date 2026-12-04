@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Slim Code
+GenericName=AI Coding Agent
+Comment=Token-frugal AI coding agent
+Exec=slimcode
+Icon=dev.slimcode.App
+Terminal=false
+Categories=Development;IDE;
+StartupWMClass=dev.slimcode.App
+Keywords=ai;code;agent;llm;

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slimcode"
+version = "0.2.0"
+description = "Token-frugal AI coding agent with a desktop app and a terminal UI"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["httpx"]
+
+[project.optional-dependencies]
+tui = ["textual", "rich"]
+
+[project.scripts]
+slimcode = "slimcode.cli:main"
+
+[tool.setuptools]
+packages = ["slimcode"]

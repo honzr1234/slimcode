@@ -1,0 +1,1260 @@
+"""slimcode.gui - one window, no dialogs, its own look.
+
+Left sidebar: Projects / Files / Map. Main area: Chat tab + code tabs per project.
+Bottom of the chat: model chip, thinking level, toggles. Settings is a page, not a popup.
+"""
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+
+try:
+    gi.require_version("GtkSource", "5")
+    from gi.repository import GtkSource  # noqa: E402
+    GtkSource.init()
+    HAS_SOURCE = True
+except Exception:
+    HAS_SOURCE = False
+
+from .core import (CODE_EXT, COMMANDS, IGNORE, THINK_LEVELS, Config, Session,  # noqa: E402
+                   list_projects, new_project, suggest, symbol_name)
+from .themes import ORDER, THEMES, build_css  # noqa: E402
+
+APP_ID = "dev.slimcode.App"
+
+
+# ====================================================================== tiny helpers
+def ui(fn, *args):
+    """Run fn(*args) on the GTK main thread."""
+    def run():
+        fn(*args)
+        return False
+    GLib.idle_add(run)
+
+
+def clear(box):
+    while (c := box.get_first_child()):
+        box.remove(c)
+
+
+def lbl(text="", css=(), **kw):
+    kw.setdefault("xalign", 0)
+    w = Gtk.Label(label=text, **kw)
+    for c in css:
+        w.add_css_class(c)
+    return w
+
+
+def btn(text, cb=None, css=(), tip=None, **kw):
+    b = Gtk.Button(label=text, **kw)
+    for c in css:
+        b.add_css_class(c)
+    if tip:
+        b.set_tooltip_text(tip)
+    if cb:
+        b.connect("clicked", lambda *_: cb())
+    return b
+
+
+def vbox(spacing=0, css=(), **kw):
+    b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing, **kw)
+    for c in css:
+        b.add_css_class(c)
+    return b
+
+
+def hbox(spacing=0, css=(), **kw):
+    b = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=spacing, **kw)
+    for c in css:
+        b.add_css_class(c)
+    return b
+
+
+def set_on(widget, on):
+    (widget.add_css_class if on else widget.remove_css_class)("on")
+
+
+def text_body(text, wrap=True):
+    return Gtk.Label(label=text, xalign=0, selectable=True, wrap=wrap,
+                     wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=100)
+
+
+# ====================================================================== sidebar panels
+class FilesPanel(Gtk.Box):
+    """Collapsible project tree. Click a file to open it in a tab, click the dot to add it to the context."""
+
+    def __init__(self, page):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.page, self.open_dirs = page, set()
+        head = hbox(4)
+        head.append(lbl(page.root.name, ["bold"], hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+        head.append(btn("⟳", self.refresh, ["chip"], "Refresh"))
+        head.append(btn("⊟", self.collapse, ["chip"], "Collapse all"))
+        self.rows = vbox()
+        self.append(head)
+        self.append(Gtk.ScrolledWindow(vexpand=True, child=self.rows, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.refresh()
+
+    def collapse(self):
+        self.open_dirs.clear()
+        self.refresh()
+
+    def refresh(self):
+        clear(self.rows)
+        self._walk("", 0)
+
+    def _walk(self, rel, depth):
+        try:
+            entries = sorted((self.page.root / rel).iterdir(), key=lambda p: (p.is_file(), p.name.lower()))
+        except OSError:
+            return
+        for p in entries[:400]:
+            if p.name.startswith(".") or p.name in IGNORE:
+                continue
+            r = f"{rel}/{p.name}" if rel else p.name
+            self._row(p.name, r, depth, p.is_dir())
+            if p.is_dir() and r in self.open_dirs:
+                self._walk(r, depth + 1)
+
+    def _row(self, name, rel, depth, is_dir):
+        h = hbox()
+        b = Gtk.Button(hexpand=True)
+        b.add_css_class("rowbtn")
+        inner = hbox(6, margin_start=depth * 14)
+        glyph = ("▾" if rel in self.open_dirs else "▸") if is_dir else "·"
+        inner.append(lbl(glyph, ["dim"]))
+        inner.append(lbl(name, ellipsize=Pango.EllipsizeMode.END))
+        b.set_child(inner)
+        if is_dir:
+            b.connect("clicked", lambda *_: self._toggle(rel))
+        else:
+            b.connect("clicked", lambda *_: self.page.open_file(rel))
+        h.append(b)
+        if not is_dir:
+            dot = Gtk.Button(label="●", tooltip_text="In context - sent with every prompt")
+            dot.add_css_class("ctxdot")
+            set_on(dot, rel in self.page.session.files)
+            dot.connect("clicked", lambda *_: self.page.toggle_ctx(rel))
+            h.append(dot)
+        self.rows.append(h)
+
+    def _toggle(self, rel):
+        self.open_dirs.symmetric_difference_update({rel})
+        self.refresh()
+
+
+class MapPanel(Gtk.Box):
+    """Symbol map of the whole project: files > classes/functions. Click a symbol to jump to it."""
+
+    def __init__(self, page):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.page = page
+        head = hbox(4)
+        head.append(lbl("Project map", ["bold"], hexpand=True))
+        head.append(btn("⟳", self.refresh, ["chip"], "Refresh"))
+        self.body = vbox()
+        self.append(head)
+        self.append(Gtk.ScrolledWindow(vexpand=True, child=self.body, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.refresh()
+
+    def refresh(self):
+        clear(self.body)
+        s = self.page.session
+        files = [f for f in s.repo_files() if (self.page.root / f).suffix in CODE_EXT][:300]
+        if not files:
+            self.body.append(lbl("No code files yet.", ["dim"]))
+        for f in files:
+            names = s._outline(f)
+            rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN)
+            inner = vbox()
+            for line in names:
+                sym = symbol_name(line)
+                b = Gtk.Button()
+                b.add_css_class("rowbtn")
+                b.set_child(lbl(line.rstrip(), ["mono"], margin_start=22, ellipsize=Pango.EllipsizeMode.END))
+                b.connect("clicked", lambda *_, f=f, sym=sym: self.page.open_file(f, sym))
+                inner.append(b)
+            rev.set_child(inner)
+            head = hbox()
+            hb = Gtk.Button(hexpand=True)
+            hb.add_css_class("rowbtn")
+            hb.set_child(lbl(f"▸ {f}" if names else f"· {f}", ellipsize=Pango.EllipsizeMode.START))
+            hb.connect("clicked", lambda *_, r=rev, b=hb, f=f, n=bool(names): self._toggle(r, b, f, n))
+            head.append(hb)
+            self.body.append(head)
+            self.body.append(rev)
+
+    def _toggle(self, rev, button, f, has_syms):
+        if not has_syms:
+            self.page.open_file(f)
+            return
+        rev.set_reveal_child(not rev.get_reveal_child())
+        button.get_child().set_text(("▾ " if rev.get_reveal_child() else "▸ ") + f)
+
+
+class Sidebar(Gtk.Box):
+    def __init__(self, win):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.win = win
+        self.add_css_class("sidebar")
+        self.set_size_request(290, -1)
+        for m in ("top", "bottom", "start", "end"):
+            getattr(self, f"set_margin_{m}")(10)
+        self.append(btn("＋  New project", win.go_home, ["accent"]))
+        tabs = hbox(4)
+        self.tab_btns = {}
+        for key, title in (("projects", "Projects"), ("files", "Files"), ("map", "Map")):
+            b = btn(title, lambda k=key: self.show_tab(k), ["navtab"])
+            self.tab_btns[key] = b
+            tabs.append(b)
+        self.append(tabs)
+        self.stack = Gtk.Stack(vexpand=True)
+        self.proj_box = vbox(2)
+        self.stack.add_named(Gtk.ScrolledWindow(child=self.proj_box, hscrollbar_policy=Gtk.PolicyType.NEVER), "projects")
+        self.files_stack, self.map_stack = Gtk.Stack(), Gtk.Stack()
+        for s in (self.files_stack, self.map_stack):
+            s.add_named(lbl("Open a project to see it here.", ["dim"], margin_top=8), "none")
+        self.stack.add_named(self.files_stack, "files")
+        self.stack.add_named(self.map_stack, "map")
+        self.append(self.stack)
+        self.show_tab("projects")
+
+    def show_tab(self, key):
+        self.stack.set_visible_child_name(key)
+        for k, b in self.tab_btns.items():
+            set_on(b, k == key)
+
+    def add_project_panels(self, page):
+        self.files_stack.add_named(page.files_panel, str(page.root))
+        self.map_stack.add_named(page.map_panel, str(page.root))
+
+    def select(self, page):
+        self.files_stack.set_visible_child_name(str(page.root))
+        self.map_stack.set_visible_child_name(str(page.root))
+
+    def refresh_projects(self):
+        clear(self.proj_box)
+        cur = str(self.win.current.root) if self.win.current else ""
+        items = list_projects(self.win.cfg)
+        if not items:
+            self.proj_box.append(lbl("No projects yet. Describe one on the home screen.", ["dim"], wrap=True))
+        for name, path in items:
+            b = Gtk.Button()
+            b.add_css_class("rowbtn")
+            if path == cur:
+                b.add_css_class("current")
+            col = vbox(0)
+            col.append(lbl(name, ["bold"], ellipsize=Pango.EllipsizeMode.END))
+            col.append(lbl(path.replace(str(Path.home()), "~"), ["dim", "small"], ellipsize=Pango.EllipsizeMode.MIDDLE))
+            b.set_child(col)
+            b.connect("clicked", lambda *_, p=path: self.win.open_project(p))
+            self.proj_box.append(b)
+
+
+# ====================================================================== code viewer
+class CodeView(Gtk.Box):
+    def __init__(self, page, rel):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.page, self.rel = page, rel
+        self.path = page.root / rel
+        head = hbox(6, margin_start=12, margin_end=12, margin_top=8, margin_bottom=8)
+        head.append(lbl(rel, ["mono", "dim"], hexpand=True, ellipsize=Pango.EllipsizeMode.START))
+        self.ctx_btn = btn("", self._ctx, ["chip"])
+        head.append(self.ctx_btn)
+        head.append(btn("Copy", self._copy, ["chip"]))
+        head.append(btn("Reload", self.reload, ["chip"]))
+        if HAS_SOURCE:
+            self.buf = GtkSource.Buffer()
+            self.view = GtkSource.View.new_with_buffer(self.buf)
+            self.view.set_show_line_numbers(True)
+            self.view.set_highlight_current_line(True)
+            lang = GtkSource.LanguageManager.get_default().guess_language(rel, None)
+            if lang:
+                self.buf.set_language(lang)
+            self.buf.set_highlight_syntax(True)
+        else:
+            self.view = Gtk.TextView()
+            self.buf = self.view.get_buffer()
+        self.view.set_editable(False)
+        self.view.set_cursor_visible(False)
+        self.view.set_monospace(True)
+        self.view.set_left_margin(10)
+        self.view.set_top_margin(8)
+        self.view.add_css_class("mono")
+        self.view.add_css_class("codeview")
+        self.append(head)
+        self.append(Gtk.ScrolledWindow(vexpand=True, hexpand=True, child=self.view))
+        self.on_theme()
+        self.reload()
+
+    def on_theme(self):
+        if not HAS_SOURCE:
+            return
+        mgr = GtkSource.StyleSchemeManager.get_default()
+        ids = ["Adwaita-dark", "classic-dark", "oblivion"] if self.page.win.theme["dark"] else ["Adwaita", "classic", "tango"]
+        for i in ids:
+            sch = mgr.get_scheme(i)
+            if sch:
+                self.buf.set_style_scheme(sch)
+                break
+
+    def _ctx(self):
+        self.page.toggle_ctx(self.rel)
+        self.update_ctx()
+
+    def update_ctx(self):
+        inctx = self.rel in self.page.session.files
+        self.ctx_btn.set_label("✓ In context" if inctx else "Add to context")
+        set_on(self.ctx_btn, inctx)
+
+    def _copy(self):
+        b = self.buf
+        self.get_clipboard().set_text(b.get_text(b.get_start_iter(), b.get_end_iter(), False))
+        self.page.win.toast("Copied")
+
+    def reload(self):
+        try:
+            text = self.path.read_text(errors="replace")
+        except OSError:
+            text = "(cannot read this file)"
+        if len(text) > 400_000:
+            text = text[:400_000] + "\n… (truncated)"
+        self.buf.set_text(text, -1)
+        self.text = text
+        self.update_ctx()
+
+    def goto(self, symbol):
+        pat = re.compile(r"\b(?:def|class|function|fn|func|struct|interface|impl|type)\s+" + re.escape(symbol) + r"\b")
+        offset = 0
+        for line in self.text.split("\n"):
+            if pat.search(line):
+                it = self.buf.get_iter_at_offset(offset)
+                self.buf.place_cursor(it)
+                GLib.idle_add(lambda: (self.view.scroll_to_iter(it, 0.05, True, 0.0, 0.25), False)[1])
+                return
+            offset += len(line) + 1
+
+
+# ====================================================================== model panel (inline, not a popup)
+class ModelPanel(Gtk.Box):
+    def __init__(self, page):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.add_css_class("panel")
+        self.page = page
+        top = hbox(6)
+        self.search = Gtk.Entry(placeholder_text="Search models, or type provider/model and press Enter", hexpand=True)
+        self.search.connect("changed", lambda *_: self.fill())
+        self.search.connect("activate", lambda *_: self._custom())
+        top.append(self.search)
+        top.append(btn("Providers & keys →", page.win.show_settings, ["link"]))
+        self.list = vbox(2)
+        self.append(top)
+        self.append(Gtk.ScrolledWindow(min_content_height=60, max_content_height=300, propagate_natural_height=True,
+                                       child=self.list, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.fill()
+
+    def fill(self):
+        clear(self.list)
+        cfg, q = self.page.win.cfg, self.search.get_text().strip().lower()
+        last = None
+        for name, ok in cfg.model_choices():
+            if q and q not in name.lower():
+                continue
+            prov = name.split("/", 1)[0]
+            if prov != last:
+                last = prov
+                h = hbox(6, margin_top=6)
+                h.append(lbl(prov.upper(), ["dim", "small", "bold"]))
+                h.append(lbl("● connected" if ok else "needs API key", ["ok" if ok else "dim", "small"]))
+                self.list.append(h)
+            b = Gtk.Button()
+            b.add_css_class("suggest")
+            if name == cfg["model"]:
+                b.add_css_class("sel")
+            row = hbox(8)
+            row.append(lbl(("✓ " if name == cfg["model"] else "   ") + name.split("/", 1)[1], hexpand=True))
+            b.set_child(row)
+            b.connect("clicked", lambda *_, n=name: self.page.win.set_model(n))
+            self.list.append(b)
+
+    def _custom(self):
+        v = self.search.get_text().strip()
+        if "/" in v:
+            self.page.win.set_model(v)
+
+
+# ====================================================================== project page
+THINK_LABELS = {"auto": "Auto", "off": "Off", "low": "Low", "medium": "Med", "high": "High"}
+
+
+class ProjectPage(Gtk.Box):
+    def __init__(self, win, root):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.win, self.root = win, Path(root).resolve()
+        self.session = Session(win.cfg, self.root)
+        self.busy, self.ask_mode = False, False
+        self.sugg, self.sugg_idx, self.sugg_btns = [], 0, []
+        self.code_views, self.tab_widgets = {}, {}
+        self.files_panel, self.map_panel = FilesPanel(self), MapPanel(self)
+
+        self.tabbar = hbox(2, css=["tabbar"])
+        self.content = Gtk.Stack(vexpand=True, hexpand=True)
+        self.content.add_named(self._build_chat(), "chat")
+        self._add_tab("chat", "Chat", False)
+        self.show_tab("chat")
+        self.append(self.tabbar)
+        self.append(self.content)
+        self.update_toolbar()
+        self.add_note("Type / for commands. Click ● beside a file to add it to the context - "
+                      "slimcode also picks files named in your prompt on its own.")
+
+    # ---------------------------------------------------------------- tabs
+    def _add_tab(self, key, title, closable):
+        w = hbox()
+        w.add_css_class("tab")
+        w.append(btn(title, lambda: self.show_tab(key)))
+        if closable:
+            w.append(btn("×", lambda: self.close_tab(key), tip="Close"))
+        self.tabbar.append(w)
+        self.tab_widgets[key] = w
+
+    def show_tab(self, key):
+        self.content.set_visible_child_name(key)
+        for k, w in self.tab_widgets.items():
+            (w.add_css_class if k == key else w.remove_css_class)("active")
+        self.active = key
+
+    def close_tab(self, key):
+        v = self.code_views.pop(key, None)
+        if v:
+            self.content.remove(v)
+        w = self.tab_widgets.pop(key, None)
+        if w:
+            self.tabbar.remove(w)
+        self.show_tab("chat")
+
+    def open_file(self, rel, symbol=None):
+        key = "f:" + rel
+        if key not in self.code_views:
+            v = CodeView(self, rel)
+            self.code_views[key] = v
+            self.content.add_named(v, key)
+            self._add_tab(key, Path(rel).name, True)
+        else:
+            self.code_views[key].reload()
+        self.show_tab(key)
+        if symbol:
+            self.code_views[key].goto(symbol)
+
+    def toggle_ctx(self, rel):
+        self.session.files.symmetric_difference_update({rel})
+        self.files_panel.refresh()
+        for v in self.code_views.values():
+            v.update_ctx()
+        self.update_toolbar()
+
+    def on_theme(self):
+        for v in self.code_views.values():
+            v.on_theme()
+
+    # ---------------------------------------------------------------- chat + composer
+    def _build_chat(self):
+        root = vbox()
+        self.chat = vbox(14, margin_top=18, margin_bottom=18, margin_start=24, margin_end=24)
+        self.scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True, child=self.chat,
+                                         hscrollbar_policy=Gtk.PolicyType.NEVER)
+        root.append(self.scroll)
+        root.append(self._build_composer())
+        return root
+
+    def _build_composer(self):
+        outer = vbox(8, margin_start=24, margin_end=24, margin_bottom=16)
+        self.sug_box = vbox(0, css=["panel"])
+        self.sug_rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP, child=self.sug_box)
+        self.model_panel = ModelPanel(self)
+        self.model_rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP, child=self.model_panel)
+
+        card = vbox(2, css=["composer"])
+        self.entry = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=10, bottom_margin=4,
+                                  left_margin=12, right_margin=12)
+        kc = Gtk.EventControllerKey()
+        kc.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        kc.connect("key-pressed", self.on_key)
+        self.entry.add_controller(kc)
+        self.entry.get_buffer().connect("changed", self.on_changed)
+        card.append(Gtk.ScrolledWindow(min_content_height=52, max_content_height=200, propagate_natural_height=True,
+                                       child=self.entry, hscrollbar_policy=Gtk.PolicyType.NEVER))
+
+        bar = hbox(6, margin_start=8, margin_end=8, margin_bottom=8, margin_top=2)
+        self.model_btn = btn("", self.toggle_model_panel, ["chip"], "Choose model")
+        bar.append(self.model_btn)
+        bar.append(lbl("Thinking", ["dim", "small"], margin_start=6))
+        self.think_btns = {}
+        for lv in THINK_LEVELS:
+            b = btn(THINK_LABELS[lv], lambda lv=lv: self.win.set_thinking(lv), ["chip"],
+                    "Higher = better answers, more tokens" if lv in ("medium", "high") else None)
+            self.think_btns[lv] = b
+            bar.append(b)
+        self.auto_chip = btn("Auto files", self._toggle_auto, ["chip"], "Pick files from your prompt automatically")
+        self.map_chip = btn("Map", self._toggle_map, ["chip"], "Send the small project symbol map")
+        self.ask_chip = btn("Ask only", self._toggle_ask, ["chip"], "Answer questions without editing files")
+        for b in (self.auto_chip, self.map_chip, self.ask_chip):
+            bar.append(b)
+        bar.append(Gtk.Box(hexpand=True))
+        self.ctx_lbl = lbl("", ["dim", "small"])
+        bar.append(self.ctx_lbl)
+        self.send_btn = btn("↑", self.send, ["accent", "round"], "Send (Enter)")
+        self.stop_btn = btn("■", lambda: setattr(self.session, "cancel", True), ["accent", "round"], "Stop",
+                            visible=False)
+        bar.append(self.send_btn)
+        bar.append(self.stop_btn)
+        card.append(bar)
+
+        outer.append(self.sug_rev)
+        outer.append(self.model_rev)
+        outer.append(card)
+        return outer
+
+    def update_toolbar(self):
+        cfg = self.win.cfg
+        self.model_btn.set_label(cfg["model"] + "  ▾")
+        for lv, b in self.think_btns.items():
+            set_on(b, cfg["thinking"] == lv)
+        set_on(self.auto_chip, cfg["auto_files"])
+        set_on(self.map_chip, self.session.use_map)
+        set_on(self.ask_chip, self.ask_mode)
+        self.ctx_lbl.set_text(self.session.status_short())
+        self.ctx_lbl.set_tooltip_text(self.session.status())
+        self.model_panel.fill()
+
+    def toggle_model_panel(self):
+        show = not self.model_rev.get_reveal_child()
+        self.model_rev.set_reveal_child(show)
+        if show:
+            self.sug_rev.set_reveal_child(False)
+            self.model_panel.fill()
+            self.model_panel.search.grab_focus()
+        else:
+            self.entry.grab_focus()
+
+    def _toggle_auto(self):
+        self.win.cfg["auto_files"] = not self.win.cfg["auto_files"]
+        self.win.cfg.save()
+        self.update_toolbar()
+
+    def _toggle_map(self):
+        self.session.use_map = not self.session.use_map
+        self.update_toolbar()
+
+    def _toggle_ask(self):
+        self.ask_mode = not self.ask_mode
+        self.update_toolbar()
+
+    # ---------------------------------------------------------------- chat widgets
+    def scroll_end(self):
+        a = self.scroll.get_vadjustment()
+        a.set_value(a.get_upper() - a.get_page_size())
+        return False
+
+    def add(self, w):
+        self.chat.append(w)
+        GLib.idle_add(self.scroll_end)
+
+    def add_user(self, text):
+        card = hbox(css=["msg-user"], halign=Gtk.Align.START)
+        card.append(text_body(text))
+        self.add(card)
+
+    def add_bot(self):
+        box = vbox(8, halign=Gtk.Align.START)
+        live = text_body("thinking…")
+        live.add_css_class("dim")
+        box.append(live)
+        self.add(box)
+        return box, live
+
+    def add_note(self, text, css="dim"):
+        self.add(lbl(text, [css, "small"], wrap=True, selectable=True))
+
+    def render_reply(self, box, text):
+        """Plain paragraphs + monospace cards for ``` fences."""
+        clear(box)
+        for i, part in enumerate(re.split(r"```[^\n]*\n?", text)):
+            part = part.strip("\n")
+            if not part:
+                continue
+            if i % 2 == 0:
+                box.append(text_body(part))
+            else:
+                cb = vbox(css=["codeblock"])
+                cb.append(Gtk.ScrolledWindow(propagate_natural_height=True, vscrollbar_policy=Gtk.PolicyType.NEVER,
+                                             child=Gtk.Label(label=part, xalign=0, selectable=True,
+                                                             css_classes=["mono"])))
+                box.append(cb)
+
+    def add_diff(self, e):
+        card = vbox(4, css=["diffcard"])
+        head = hbox(8)
+        if e["err"]:
+            head.append(lbl(f"✗ {e['path']} - {e['err']}", ["err"], hexpand=True, wrap=True))
+            card.append(head)
+        else:
+            head.append(lbl(("＋ " if e["created"] else "✎ ") + e["path"], ["bold"], hexpand=True))
+            head.append(btn("Open", lambda p=e["path"]: self.open_file(p), ["chip"]))
+            card.append(head)
+            tv = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.NONE)
+            tv.add_css_class("mono")
+            tv.add_css_class("plain")
+            buf = tv.get_buffer()
+            buf.create_tag("add", foreground="#3fb950")
+            buf.create_tag("del", foreground="#f0616d")
+            buf.create_tag("hunk", foreground="#58a6ff")
+            for line in e["diff"].splitlines(True):
+                start = buf.get_end_iter().get_offset()
+                buf.insert(buf.get_end_iter(), line)
+                tag = ("hunk" if line.startswith(("+++", "---", "@@")) else
+                       "add" if line.startswith("+") else "del" if line.startswith("-") else None)
+                if tag:
+                    buf.apply_tag_by_name(tag, buf.get_iter_at_offset(start), buf.get_end_iter())
+            card.append(Gtk.ScrolledWindow(child=tv, hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                                           vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True))
+        self.add(card)
+
+    # ---------------------------------------------------------------- input + inline command menu
+    def get_text(self):
+        b = self.entry.get_buffer()
+        return b.get_text(b.get_start_iter(), b.get_end_iter(), False)
+
+    def on_changed(self, buf):
+        v = self.get_text()
+        self.sugg = [] if "\n" in v else suggest(self.win.cfg, self.session, v)
+        self.sugg_idx, self.sugg_btns = 0, []
+        clear(self.sug_box)
+        if not self.sugg:
+            self.sug_rev.set_reveal_child(False)
+            return
+        self.model_rev.set_reveal_child(False)
+        for i, (_, lab, desc) in enumerate(self.sugg):
+            b = Gtk.Button()
+            b.add_css_class("suggest")
+            row = hbox(14)
+            row.append(lbl(lab, ["bold", "accent-text"]))
+            row.append(lbl(desc, ["dim"], hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+            b.set_child(row)
+            b.connect("clicked", lambda *_, i=i: self.accept(i))
+            self.sug_box.append(b)
+            self.sugg_btns.append(b)
+        self._hl()
+        self.sug_rev.set_reveal_child(True)
+
+    def _hl(self):
+        for i, b in enumerate(self.sugg_btns):
+            (b.add_css_class if i == self.sugg_idx else b.remove_css_class)("sel")
+
+    def accept(self, idx=None):
+        if not self.sugg:
+            return
+        b = self.entry.get_buffer()
+        b.set_text(self.sugg[self.sugg_idx if idx is None else idx][0], -1)
+        b.place_cursor(b.get_end_iter())
+        self.entry.grab_focus()
+
+    def on_key(self, ctl, keyval, keycode, state):
+        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        menu = self.sug_rev.get_reveal_child() and bool(self.sugg)
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            if shift:
+                return False
+            v = self.get_text().strip()
+            if menu and v.startswith("/") and " " not in v and v not in {c for c, _, _ in COMMANDS}:
+                self.accept()
+            else:
+                self.send()
+            return True
+        if keyval == Gdk.KEY_Escape:
+            self.sug_rev.set_reveal_child(False)
+            self.model_rev.set_reveal_child(False)
+            return True
+        if menu:
+            if keyval == Gdk.KEY_Tab:
+                self.accept()
+                return True
+            if keyval in (Gdk.KEY_Down, Gdk.KEY_Up):
+                self.sugg_idx = (self.sugg_idx + (1 if keyval == Gdk.KEY_Down else -1)) % len(self.sugg)
+                self._hl()
+                return True
+        return False
+
+    # ---------------------------------------------------------------- sending
+    def send(self):
+        text = self.get_text().strip()
+        if not text or self.busy:
+            return
+        self.entry.get_buffer().set_text("", -1)
+        self.sug_rev.set_reveal_child(False)
+        if text.startswith("/") and not text.startswith("/ask "):
+            self.command(text)
+            return
+        ask = self.ask_mode or text.startswith("/ask ")
+        self.submit(text[5:] if text.startswith("/ask ") else text, ask)
+
+    def submit(self, text, ask=False):
+        if self.busy:
+            return
+        self.add_user(text)
+        box, live = self.add_bot()
+        self.busy = True
+        self.send_btn.set_visible(False)
+        self.stop_btn.set_visible(True)
+        threading.Thread(target=self._worker, args=(text, ask, box, live), daemon=True).start()
+
+    def _worker(self, text, ask, box, live):
+        last = [0.0]
+
+        def delta(b):
+            if time.time() - last[0] > 0.08:
+                last[0] = time.time()
+                ui(lambda: (live.set_text(b), live.remove_css_class("dim"), self.scroll_end()))
+
+        try:
+            res = self.session.turn(text, ask, delta, lambda s: ui(self.add_note, s))
+        except Exception as e:
+            ui(self._done, box, None, str(e))
+            return
+        ui(self._done, box, res, None)
+
+    def _done(self, box, res, err):
+        self.busy = False
+        self.send_btn.set_visible(True)
+        self.stop_btn.set_visible(False)
+        if err:
+            clear(box)
+            box.append(lbl("Request failed", ["bold"]))
+            self.add_note(err, "err")
+            if "API key" in err:
+                self.add_note("Open Settings (⚙) to add one.", "dim")
+        else:
+            self.render_reply(box, res["text"] or "(no text)")
+            for e in res["edits"]:
+                self.add_diff(e)
+                key = "f:" + e["path"]
+                if key in self.code_views:
+                    self.code_views[key].reload()
+        self.files_panel.refresh()
+        self.map_panel.refresh()
+        self.update_toolbar()
+        self.win.sidebar.refresh_projects()
+        GLib.idle_add(self.scroll_end)
+
+    # ---------------------------------------------------------------- slash commands
+    def command(self, text):
+        cmd, _, arg = text.partition(" ")
+        arg, s, cfg, win = arg.strip(), self.session, self.win.cfg, self.win
+        if cmd == "/add":
+            for pat in arg.split():
+                hits = [f for f in s.repo_files() if f == pat or Path(f).match(pat)] or \
+                       ([pat] if s.safe(pat) else [])
+                s.files.update(hits)
+                self.add_note(("+ " + ", ".join(hits)) if hits else f"no match: {pat}")
+        elif cmd == "/drop":
+            if arg:
+                for pat in arg.split():
+                    s.files = {f for f in s.files if not (f == pat or Path(f).match(pat))}
+            else:
+                s.files.clear()
+            self.add_note("dropped")
+        elif cmd == "/ls":
+            self.add_note("\n".join(sorted(s.files)) or "no files in context")
+        elif cmd == "/model":
+            if arg:
+                win.set_model(arg)
+            else:
+                self.toggle_model_panel()
+        elif cmd == "/think":
+            if arg in THINK_LEVELS:
+                win.set_thinking(arg)
+            else:
+                self.add_note("levels: " + ", ".join(THINK_LEVELS))
+        elif cmd == "/connect":
+            win.show_settings()
+        elif cmd == "/provider":
+            parts = arg.split()
+            if len(parts) == 2:
+                cfg.add_provider(*parts)
+                self.add_note(f"added provider {parts[0]} - add its key in Settings")
+            else:
+                self.add_note("usage: /provider <name> <base_url>")
+        elif cmd == "/fetch":
+            win.fetch_models(arg or cfg["model"].partition("/")[0], self.add_note)
+        elif cmd == "/addmodel":
+            prov, _, name = arg.partition("/")
+            if prov in cfg["providers"] and name:
+                cfg.add_model(prov, name)
+                self.add_note(f"added {arg}")
+            else:
+                self.add_note("usage: /addmodel provider/model")
+        elif cmd == "/auto":
+            self._toggle_auto()
+        elif cmd == "/map":
+            self._toggle_map()
+        elif cmd == "/undo":
+            n = s.undo_last()
+            self.add_note(f"reverted {n} file(s)" if n else "nothing to undo")
+            for v in self.code_views.values():
+                v.reload()
+        elif cmd == "/clear":
+            s.history.clear()
+            self.add_note("history cleared")
+        elif cmd == "/help":
+            self.add_note("\n".join(f"{c} {a}   {d}" for c, a, d in COMMANDS))
+        else:
+            self.add_note(f"unknown command {cmd}")
+        self.files_panel.refresh()
+        self.update_toolbar()
+
+
+# ====================================================================== home + settings pages
+class Home(Gtk.Box):
+    def __init__(self, win):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=14, valign=Gtk.Align.CENTER,
+                         halign=Gtk.Align.CENTER)
+        self.win = win
+        self.append(lbl("What are we building?", ["h1"], halign=Gtk.Align.CENTER))
+        self.sub = lbl("", ["dim"], halign=Gtk.Align.CENTER)
+        self.append(self.sub)
+        card = vbox(6, css=["composer"])
+        card.set_size_request(680, -1)
+        self.entry = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=12, bottom_margin=6,
+                                  left_margin=14, right_margin=14)
+        kc = Gtk.EventControllerKey()
+        kc.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        kc.connect("key-pressed", self._key)
+        self.entry.add_controller(kc)
+        card.append(Gtk.ScrolledWindow(min_content_height=90, max_content_height=240, propagate_natural_height=True,
+                                       child=self.entry, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        row = hbox(8, margin_start=10, margin_end=10, margin_bottom=10)
+        self.hint = lbl("", ["dim", "small"], hexpand=True)
+        row.append(self.hint)
+        row.append(btn("Start project ↑", self.start, ["accent"]))
+        card.append(row)
+        self.append(card)
+        self.recent = vbox(2, margin_top=10)
+        self.recent.set_size_request(680, -1)
+        self.append(self.recent)
+        self.refresh()
+
+    def _key(self, ctl, keyval, keycode, state):
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and not state & Gdk.ModifierType.SHIFT_MASK:
+            self.start()
+            return True
+        return False
+
+    def start(self):
+        b = self.entry.get_buffer()
+        text = b.get_text(b.get_start_iter(), b.get_end_iter(), False).strip()
+        if text:
+            b.set_text("", -1)
+            self.win.start_from_prompt(text)
+
+    def refresh(self):
+        cfg = self.win.cfg
+        self.sub.set_text("Describe it - slimcode creates the project folder for you in "
+                          + cfg["workspace"].replace(str(Path.home()), "~"))
+        self.hint.set_text(f"{cfg['model']} · thinking {cfg['thinking']}  (change in a project or Settings)")
+        clear(self.recent)
+        items = list_projects(cfg)[:6]
+        if items:
+            self.recent.append(lbl("Recent", ["dim", "small", "bold"]))
+        for name, path in items:
+            b = Gtk.Button()
+            b.add_css_class("rowbtn")
+            r = hbox(10)
+            r.append(lbl(name, ["bold"]))
+            r.append(lbl(path.replace(str(Path.home()), "~"), ["dim", "small"], hexpand=True,
+                         ellipsize=Pango.EllipsizeMode.MIDDLE))
+            b.set_child(r)
+            b.connect("clicked", lambda *_, p=path: self.win.open_project(p))
+            self.recent.append(b)
+        self.entry.grab_focus()
+
+
+def stepper(value, lo, hi, step, on_change):
+    box, cur = hbox(6), [value]
+    v = lbl(str(value), ["bold"], width_chars=7, xalign=0.5)
+
+    def bump(d):
+        cur[0] = max(lo, min(hi, cur[0] + d * step))
+        v.set_text(str(cur[0]))
+        on_change(cur[0])
+    box.append(btn("−", lambda: bump(-1), ["chip"]))
+    box.append(v)
+    box.append(btn("+", lambda: bump(1), ["chip"]))
+    return box
+
+
+class Settings(Gtk.ScrolledWindow):
+    def __init__(self, win):
+        super().__init__(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, hexpand=True)
+        self.win = win
+
+    def row(self, title, sub, widget):
+        r = hbox(12)
+        col = vbox(0, hexpand=True)
+        col.append(lbl(title, ["bold"]))
+        if sub:
+            col.append(lbl(sub, ["dim", "small"], wrap=True))
+        r.append(col)
+        r.append(widget)
+        return r
+
+    def rebuild(self):
+        win, cfg = self.win, self.win.cfg
+        col = vbox(18, halign=Gtk.Align.CENTER, margin_top=24, margin_bottom=40, margin_start=24, margin_end=24)
+        col.set_size_request(740, -1)
+        head = hbox(12)
+        head.append(btn("← Back", win.back, ["chip"]))
+        head.append(lbl("Settings", ["h1"]))
+        col.append(head)
+
+        # --- appearance
+        card = vbox(10, css=["card"])
+        card.append(lbl("Appearance", ["h2"]))
+        themes = hbox(8)
+        for key in ORDER:
+            t = THEMES[key]
+            b = Gtk.Button()
+            b.add_css_class("chip")
+            set_on(b, cfg["theme"] == key)
+            inner = hbox(6)
+            inner.append(Gtk.Label(use_markup=True, label=f'<span foreground="{t["accent"]}">●</span>'
+                                                          f'<span foreground="{t["fg"]}">●</span>'))
+            inner.append(lbl(t["name"]))
+            b.set_child(inner)
+            b.connect("clicked", lambda *_, k=key: win.apply_theme(k))
+            themes.append(b)
+        card.append(themes)
+        col.append(card)
+
+        # --- workspace
+        card = vbox(10, css=["card"])
+        card.append(lbl("Workspace", ["h2"]))
+        card.append(lbl("New projects are created here, by slimcode, from what you describe. "
+                        "Anything you drop into this folder shows up in Projects.", ["dim"], wrap=True))
+        ws = Gtk.Entry(text=cfg["workspace"], hexpand=True)
+        r = hbox(8)
+        r.append(ws)
+        r.append(btn("Save", lambda: (cfg.__setitem__("workspace", ws.get_text().strip()), cfg.save(),
+                                      win.sidebar.refresh_projects(), win.toast("Workspace saved")), ["chip"]))
+        card.append(r)
+        card.append(lbl("Open a folder from somewhere else", ["bold"], margin_top=6))
+        op = Gtk.Entry(placeholder_text="/path/to/folder", hexpand=True)
+        r = hbox(8)
+        r.append(op)
+        r.append(btn("Open", lambda: win.open_project(op.get_text().strip()), ["chip"]))
+        card.append(r)
+        col.append(card)
+
+        # --- efficiency
+        card = vbox(12, css=["card"])
+        card.append(lbl("Efficiency", ["h2"]))
+        auto = btn("On" if cfg["auto_files"] else "Off", None, ["chip"])
+        set_on(auto, cfg["auto_files"])
+
+        def flip():
+            cfg["auto_files"] = not cfg["auto_files"]
+            cfg.save()
+            auto.set_label("On" if cfg["auto_files"] else "Off")
+            set_on(auto, cfg["auto_files"])
+            win.refresh_pages()
+        auto.connect("clicked", lambda *_: flip())
+        card.append(self.row("Auto-select files", "Add files named in your prompt, and files the model asks for", auto))
+
+        def setter(key):
+            return lambda v: (cfg.__setitem__(key, v), cfg.save(), win.refresh_pages())
+        card.append(self.row("Symbol map budget", "Tokens for the overview of files not in context",
+                             stepper(cfg["map_tokens"], 0, 8000, 250, setter("map_tokens"))))
+        card.append(self.row("History turns", "Past exchanges re-sent with each prompt",
+                             stepper(cfg["history_turns"], 0, 20, 1, setter("history_turns"))))
+        card.append(self.row("Send whole repo below (tokens)", "0 = off. Handy for big-context models like Gemini",
+                             stepper(cfg["full_repo_tokens"], 0, 500000, 5000, setter("full_repo_tokens"))))
+        col.append(card)
+
+        # --- providers
+        col.append(lbl("Providers & API keys", ["h2"]))
+        for name, p in list(cfg["providers"].items()):
+            card = vbox(8, css=["card"])
+            top = hbox(8)
+            top.append(lbl(name, ["h2"], hexpand=True))
+            top.append(lbl("● connected" if cfg.connected(name) else "needs API key",
+                           ["ok" if cfg.connected(name) else "dim"]))
+            card.append(top)
+            key = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text="API key", hexpand=True)
+            key.set_text(p.get("api_key", ""))
+            r = hbox(8)
+            r.append(key)
+            r.append(btn("Save key", lambda n=name, k=key: (cfg.set_key(n, k.get_text()), win.toast(f"Saved key for {n}"),
+                                                           win.refresh_pages(), self.rebuild()), ["chip"]))
+            card.append(r)
+            url = Gtk.Entry(text=p["base_url"], hexpand=True)
+            r = hbox(8)
+            r.append(url)
+            r.append(btn("Save URL", lambda n=name, u=url: (cfg["providers"][n].__setitem__("base_url", u.get_text().strip().rstrip("/")),
+                                                           cfg.save(), win.toast("Saved")), ["chip"]))
+            card.append(r)
+            count = lbl(f"{len(p['models'])} models", ["dim"], hexpand=True)
+            am = Gtk.Entry(placeholder_text="add model id", width_chars=18)
+            r = hbox(8)
+            r.append(count)
+            r.append(am)
+
+            def add_model(n=name, e=am, c=count):
+                if e.get_text().strip():
+                    cfg.add_model(n, e.get_text().strip())
+                    e.set_text("")
+                    c.set_text(f"{len(cfg['providers'][n]['models'])} models")
+                    win.refresh_pages()
+
+            def fetch(n=name, c=count):
+                win.fetch_models(n, lambda m: (win.toast(m), c.set_text(f"{len(cfg['providers'][n]['models'])} models")))
+            r.append(btn("Add", add_model, ["chip"]))
+            r.append(btn("Fetch list", fetch, ["chip"], "Download the model list from the provider"))
+            card.append(r)
+            col.append(card)
+
+        card = vbox(8, css=["card"])
+        card.append(lbl("Add provider", ["h2"]))
+        card.append(lbl("Any OpenAI-compatible endpoint: Groq, LM Studio, vLLM, a company proxy…", ["dim"]))
+        nm = Gtk.Entry(placeholder_text="name, e.g. groq", width_chars=16)
+        ur = Gtk.Entry(placeholder_text="https://api.groq.com/openai/v1", hexpand=True)
+        r = hbox(8)
+        r.append(nm)
+        r.append(ur)
+
+        def add_provider():
+            n, u = nm.get_text().strip(), ur.get_text().strip()
+            if n and n.replace("-", "").replace("_", "").isalnum() and u.startswith("http") and n not in cfg["providers"]:
+                cfg.add_provider(n, u)
+                self.rebuild()
+            else:
+                win.toast("Need a new unique name and an http(s) URL")
+        r.append(btn("Add", add_provider, ["chip"]))
+        card.append(r)
+        col.append(card)
+        self.set_child(col)
+
+
+# ====================================================================== window
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app, cfg):
+        super().__init__(application=app, title="Slim Code", default_width=1320, default_height=840)
+        self.set_icon_name(APP_ID)
+        self.cfg, self.pages, self.current, self.prev_view = cfg, {}, None, "home"
+        self.css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.theme = THEMES["claude-dark"]
+        self._load_theme(cfg["theme"])
+
+        # own title bar (no GNOME header bar)
+        bar = hbox(6, css=["titlebar"])
+        bar.append(btn("☰", self.toggle_sidebar, tip="Toggle sidebar (Ctrl+B)"))
+        bar.append(lbl("Slim Code", ["bold"], margin_start=4))
+        self.crumb = lbl("", ["dim"])
+        bar.append(self.crumb)
+        bar.append(Gtk.Box(hexpand=True))
+        bar.append(btn("◐", self.cycle_theme, tip="Next theme"))
+        bar.append(btn("⚙", self.toggle_settings, tip="Settings (Ctrl+,)"))
+        bar.append(Gtk.WindowControls(side=Gtk.PackType.END))
+        self.set_titlebar(Gtk.WindowHandle(child=bar))
+
+        self.sidebar = Sidebar(self)
+        self.side_rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_RIGHT, reveal_child=True,
+                                     child=self.sidebar)
+        self.main = Gtk.Stack(hexpand=True, vexpand=True, transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.home, self.settings = Home(self), Settings(self)
+        self.main.add_named(self.home, "home")
+        self.main.add_named(self.settings, "settings")
+        body = hbox()
+        body.append(self.side_rev)
+        body.append(self.main)
+
+        self.toast_lbl = lbl("", ["toast"])
+        self.toast_rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.CROSSFADE, halign=Gtk.Align.CENTER,
+                                      valign=Gtk.Align.END, margin_bottom=110, child=self.toast_lbl)
+        self.toast_rev.set_can_target(False)
+        overlay = Gtk.Overlay(child=body)
+        overlay.add_overlay(self.toast_rev)
+        self.set_child(overlay)
+
+        kc = Gtk.EventControllerKey()
+        kc.connect("key-pressed", self._global_key)
+        self.add_controller(kc)
+
+        self.sidebar.refresh_projects()
+        last = cfg["last"]
+        if last and Path(last).is_dir():
+            self.open_project(last)
+
+    # ---------------------------------------------------------------- theme
+    def _load_theme(self, key):
+        self.theme = THEMES.get(key, THEMES["claude-dark"])
+        css = build_css(self.theme)
+        try:
+            self.css.load_from_string(css)
+        except AttributeError:
+            self.css.load_from_data(css.encode())
+        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", self.theme["dark"])
+
+    def apply_theme(self, key):
+        self.cfg["theme"] = key
+        self.cfg.save()
+        self._load_theme(key)
+        for p in self.pages.values():
+            p.on_theme()
+        if self.main.get_visible_child_name() == "settings":
+            self.settings.rebuild()
+
+    def cycle_theme(self):
+        self.apply_theme(ORDER[(ORDER.index(self.cfg["theme"]) + 1) % len(ORDER)] if self.cfg["theme"] in ORDER else ORDER[0])
+        self.toast(self.theme["name"])
+
+    # ---------------------------------------------------------------- navigation
+    def _global_key(self, ctl, keyval, keycode, state):
+        if state & Gdk.ModifierType.CONTROL_MASK:
+            if keyval == Gdk.KEY_b:
+                self.toggle_sidebar()
+                return True
+            if keyval == Gdk.KEY_comma:
+                self.toggle_settings()
+                return True
+            if keyval == Gdk.KEY_n:
+                self.go_home()
+                return True
+        return False
+
+    def toggle_sidebar(self):
+        self.side_rev.set_reveal_child(not self.side_rev.get_reveal_child())
+
+    def toast(self, msg, ms=2200):
+        self.toast_lbl.set_text(msg)
+        self.toast_rev.set_reveal_child(True)
+        GLib.timeout_add(ms, lambda: (self.toast_rev.set_reveal_child(False), False)[1])
+
+    def go_home(self):
+        self.home.refresh()
+        self.current = None
+        self.crumb.set_text("")
+        self.main.set_visible_child_name("home")
+        self.sidebar.show_tab("projects")
+        self.sidebar.refresh_projects()
+
+    def show_settings(self):
+        view = self.main.get_visible_child_name()
+        if view != "settings":
+            self.prev_view = view
+        self.settings.rebuild()
+        self.main.set_visible_child_name("settings")
+
+    def toggle_settings(self):
+        if self.main.get_visible_child_name() == "settings":
+            self.back()
+        else:
+            self.show_settings()
+
+    def back(self):
+        self.main.set_visible_child_name(self.prev_view if self.main.get_child_by_name(self.prev_view) else "home")
+
+    def open_project(self, path):
+        path = str(Path(path).expanduser().resolve())
+        if not Path(path).is_dir():
+            self.toast("Folder not found")
+            return None
+        page = self.pages.get(path)
+        if not page:
+            page = ProjectPage(self, path)
+            self.pages[path] = page
+            self.main.add_named(page, "p:" + path)
+            self.sidebar.add_project_panels(page)
+            ws = Path(self.cfg["workspace"]).expanduser().resolve()
+            if Path(path).parent != ws and path not in self.cfg["projects"]:
+                self.cfg["projects"].append(path)
+        self.current = page
+        self.cfg["last"] = path
+        self.cfg.save()
+        self.sidebar.select(page)
+        self.sidebar.refresh_projects()
+        self.crumb.set_text("  ·  " + page.root.name)
+        self.main.set_visible_child_name("p:" + path)
+        page.entry.grab_focus()
+        return page
+
+    def start_from_prompt(self, text):
+        """Home screen: create the project folder by itself, open it, send the prompt."""
+        page = self.open_project(new_project(self.cfg, text))
+        if page:
+            self.sidebar.show_tab("files")
+            page.submit(text, False)
+
+    # ---------------------------------------------------------------- shared settings actions
+    def refresh_pages(self):
+        for p in self.pages.values():
+            p.update_toolbar()
+        self.home.refresh()
+
+    def set_model(self, name):
+        prov, _, m = name.partition("/")
+        if prov not in self.cfg["providers"] or not m:
+            self.toast("Use provider/model")
+            return
+        self.cfg.add_model(prov, m)
+        self.cfg["model"] = name
+        self.cfg.save()
+        for p in self.pages.values():
+            p.model_rev.set_reveal_child(False)
+        self.refresh_pages()
+        if not self.cfg.connected(prov):
+            self.toast(f"Add an API key for {prov}")
+            self.show_settings()
+
+    def set_thinking(self, level):
+        self.cfg["thinking"] = level
+        self.cfg.save()
+        self.refresh_pages()
+
+    def fetch_models(self, prov, report):
+        if prov not in self.cfg["providers"]:
+            report(f"unknown provider {prov}")
+            return
+
+        def work():
+            try:
+                ids = self.cfg.fetch_models(prov)
+                ui(report, f"{prov}: {len(ids)} models available")
+                ui(self.refresh_pages)
+            except Exception as e:
+                ui(report, f"fetch failed: {e}")
+        threading.Thread(target=work, daemon=True).start()
+
+
+class App(Gtk.Application):
+    def __init__(self, path=None):
+        super().__init__(application_id=APP_ID)
+        self.path = path
+        GLib.set_application_name("Slim Code")
+
+    def do_activate(self):
+        win = self.props.active_window or Window(self, Config())
+        win.present()
+        if self.path:
+            win.open_project(self.path)
+            self.path = None
+
+
+def run(path=None):
+    sys.exit(App(path).run([sys.argv[0]]))

@@ -1,0 +1,562 @@
+"""slimcode.core - shared engine for the GUI and the TUI.
+
+One request per prompt, SEARCH/REPLACE edits applied locally, tiny symbol map,
+local file auto-selection, collapsed history. No tool-calling loops.
+"""
+import ast
+import difflib
+import json
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+
+import httpx
+
+CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "slimcode" / "config.json"
+
+DEFAULTS = {
+    "model": "gemini/gemini-2.5-flash",
+    "providers": {
+        "gemini": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                   "key_env": "GEMINI_API_KEY", "api_key": "",
+                   "models": ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]},
+        "ollama": {"base_url": "http://localhost:11434/v1", "key_env": "", "api_key": "",
+                   "models": ["qwen2.5-coder:7b"]},
+        "openai": {"base_url": "https://api.openai.com/v1", "key_env": "OPENAI_API_KEY",
+                   "api_key": "", "models": ["gpt-4o-mini", "gpt-4o"]},
+        "openrouter": {"base_url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY",
+                       "api_key": "", "models": ["deepseek/deepseek-chat"]},
+    },
+    "workspace": str(Path.home() / "Documents" / "SlimCode"),   # new projects are created here
+    "projects": [],          # extra folders opened from outside the workspace
+    "last": "",              # last open project
+    "theme": "claude-dark",
+    "thinking": "auto",      # auto (send nothing) | off | low | medium | high
+    "auto_files": True,      # pick files from the prompt locally + honour NEED requests
+    "map_tokens": 1000,      # budget for the symbol map
+    "history_turns": 6,
+    "full_repo_tokens": 0,   # >0: send the whole repo if it is smaller than this many tokens
+}
+THINK_LEVELS = ["auto", "off", "low", "medium", "high"]
+
+CODE_EXT = {".py", ".js", ".ts", ".tsx", ".jsx", ".rs", ".go", ".c", ".h", ".cpp", ".hpp",
+            ".java", ".kt", ".cs", ".rb", ".php", ".sh", ".lua", ".swift"}
+TEXT_EXT = CODE_EXT | {".md", ".toml", ".json", ".txt", ".yml", ".yaml", ".html", ".css", ".ini", ".cfg"}
+IGNORE = {"node_modules", "__pycache__", "venv", ".venv", "target", "dist", "build"}
+
+EDIT_PROMPT = """You are an expert engineer editing code in the user's repo.
+Be terse: no preamble, no restating unchanged code, no long explanations.
+To change code reply ONLY with SEARCH/REPLACE blocks in exactly this format:
+
+path/to/file.py
+<<<<<<< SEARCH
+exact existing lines (as few as needed to be unique)
+=======
+replacement lines
+>>>>>>> REPLACE
+
+New file: leave SEARCH empty. Only edit files shown in <files>.
+If you need a file you cannot see, reply with just: NEED: path/to/file
+(one per line, nothing else)."""
+ASK_PROMPT = ("You are an expert engineer answering questions about the user's code. "
+              "Be concise and precise. Do not output SEARCH/REPLACE blocks.")
+
+COMMANDS = [
+    ("/add", "<files>", "add files to the context (globs ok)"),
+    ("/drop", "[files]", "remove files from the context"),
+    ("/ls", "", "list files in the context"),
+    ("/model", "[provider/model]", "pick the model"),
+    ("/think", "[level]", "thinking level: auto, off, low, medium, high"),
+    ("/connect", "[provider]", "set an API key"),
+    ("/provider", "<name> <url>", "add an OpenAI-compatible provider"),
+    ("/fetch", "[provider]", "download the provider's model list"),
+    ("/addmodel", "<provider/model>", "add a model id by hand"),
+    ("/auto", "", "toggle automatic file selection"),
+    ("/map", "", "toggle the repo map"),
+    ("/ask", "<question>", "ask without editing files"),
+    ("/undo", "", "revert the last edits"),
+    ("/clear", "", "forget chat history"),
+    ("/help", "", "show commands"),
+]
+
+_STOP = {"a", "an", "the", "me", "i", "please", "can", "you", "want", "to", "make", "create",
+         "build", "write", "need", "my", "new", "some", "simple", "that", "for", "of", "and", "with"}
+
+
+def est_tokens(s: str) -> int:
+    return len(s) // 4
+
+
+# ------------------------------------------------------------------ config
+class Config:
+    def __init__(self):
+        self.data = json.loads(json.dumps(DEFAULTS))
+        if CONFIG_PATH.exists():
+            try:
+                for k, v in json.loads(CONFIG_PATH.read_text()).items():
+                    if k == "providers":
+                        for n, p in v.items():
+                            self.data["providers"].setdefault(n, {}).update(p)
+                    else:
+                        self.data[k] = v
+            except Exception:
+                pass
+        if os.environ.get("SLIMCODE_MODEL"):
+            self.data["model"] = os.environ["SLIMCODE_MODEL"]
+
+    def __getitem__(self, k):
+        return self.data[k]
+
+    def __setitem__(self, k, v):
+        self.data[k] = v
+
+    def save(self):
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps(self.data, indent=2))
+        CONFIG_PATH.chmod(0o600)
+
+    def key(self, prov):
+        p = self.data["providers"].get(prov, {})
+        return p.get("api_key") or (os.environ.get(p["key_env"], "") if p.get("key_env") else "")
+
+    def connected(self, prov):
+        p = self.data["providers"].get(prov)
+        if not p:
+            return False
+        local = any(x in p["base_url"] for x in ("localhost", "127.0.0.1"))
+        return bool(self.key(prov)) or local
+
+    def set_key(self, prov, key):
+        self.data["providers"][prov]["api_key"] = key.strip()
+        self.save()
+
+    def add_provider(self, name, base_url):
+        self.data["providers"][name] = {"base_url": base_url.rstrip("/"), "key_env": "",
+                                        "api_key": "", "models": []}
+        self.save()
+
+    def add_model(self, prov, name):
+        ms = self.data["providers"][prov]["models"]
+        if name not in ms:
+            ms.append(name)
+        self.save()
+
+    def model_choices(self):
+        """[(provider/model, connected)] - connected providers first."""
+        out = [(f"{p}/{m}", self.connected(p)) for p, d in self.data["providers"].items()
+               for m in d["models"]]
+        return sorted(out, key=lambda x: not x[1])
+
+    def fetch_models(self, prov):
+        p = self.data["providers"][prov]
+        h = {"Authorization": "Bearer " + self.key(prov)} if self.key(prov) else {}
+        r = httpx.get(p["base_url"].rstrip("/") + "/models", headers=h, timeout=20)
+        r.raise_for_status()
+        ids = {(m.get("id") or "").removeprefix("models/") for m in r.json().get("data", [])}
+        ids.discard("")
+        p["models"] = sorted(set(p["models"]) | ids)
+        self.save()
+        return sorted(ids)
+
+
+# ------------------------------------------------------------------ projects (workspace)
+def slugify(text: str) -> str:
+    words = [w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in _STOP][:4]
+    return "-".join(words)[:40].strip("-") or time.strftime("project-%Y%m%d-%H%M")
+
+
+def new_project(cfg: Config, text: str, explicit: bool = False) -> str:
+    """Create a project folder inside the workspace by itself. Name comes from the prompt (free, local)."""
+    ws = Path(cfg["workspace"]).expanduser()
+    ws.mkdir(parents=True, exist_ok=True)
+    base = (re.sub(r"[^\w.-]+", "-", text.strip()).strip("-") if explicit else slugify(text)) or slugify("")
+    p, n = ws / base, 2
+    while p.exists():
+        p = ws / f"{base}-{n}"
+        n += 1
+    p.mkdir()
+    try:
+        subprocess.run(["git", "init", "-q", str(p)], check=True, capture_output=True)
+    except Exception:
+        pass
+    return str(p)
+
+
+def list_projects(cfg: Config):
+    """[(name, path)] - everything in the workspace plus folders opened from elsewhere, newest first."""
+    ws = Path(cfg["workspace"]).expanduser()
+    items = []
+    if ws.is_dir():
+        items = [(p.stat().st_mtime, p) for p in ws.iterdir() if p.is_dir() and not p.name.startswith(".")]
+    for e in cfg["projects"]:
+        p = Path(e)
+        if p.is_dir() and all(p != q for _, q in items):
+            items.append((p.stat().st_mtime, p))
+    items.sort(key=lambda x: -x[0])
+    return [(p.name, str(p)) for _, p in items]
+
+
+# ------------------------------------------------------------------ repo helpers
+_files_cache: dict = {}
+
+
+def repo_files(root: Path):
+    hit = _files_cache.get(root)
+    if hit and time.time() - hit[0] < 3:
+        return hit[1]
+    try:   # tracked + untracked (but not ignored) files
+        out = subprocess.run(["git", "-C", str(root), "ls-files", "-co", "--exclude-standard"],
+                             capture_output=True, text=True, check=True).stdout.split("\n")
+        res = sorted({f for f in out if f and (root / f).is_file()})
+    except Exception:
+        res = []
+        for p in root.rglob("*"):
+            parts = p.relative_to(root).parts
+            if p.is_file() and not any(x in IGNORE or x.startswith(".") for x in parts):
+                res.append("/".join(parts))
+        res.sort()
+    _files_cache[root] = (time.time(), res)
+    return res
+
+
+_GENERIC = re.compile(r"^\s*(?:export\s+)?(?:pub\s+)?(?:async\s+)?(?:function|class|fn|func|def|struct|interface|impl|type)\s+\w+[^\n{;]*", re.M)
+_NAME = re.compile(r"(?:function|class|fn|func|def|struct|interface|impl|type)\s+(\w+)")
+
+
+def symbol_name(line: str):
+    m = _NAME.search(line)
+    return m.group(1) if m else None
+
+
+def outline(path: Path):
+    try:
+        src = path.read_text(errors="ignore")
+    except Exception:
+        return []
+    if path.suffix == ".py":
+        try:
+            out = []
+            for n in ast.parse(src).body:
+                if isinstance(n, ast.ClassDef):
+                    out.append(f"class {n.name}")
+                    out += [f"  def {m.name}" for m in n.body
+                            if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))]
+                elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    out.append(f"def {n.name}")
+            return out[:40]
+        except SyntaxError:
+            pass
+    return [m.group(0).strip()[:80] for m in _GENERIC.finditer(src)][:40]
+
+
+# ------------------------------------------------------------------ edits
+def parse_blocks(text: str):
+    lines, blocks, last, i = text.split("\n"), [], "", 0
+    while i < len(lines):
+        ln = lines[i]
+        if ln.strip() == "<<<<<<< SEARCH":
+            s, r = [], []
+            i += 1
+            while i < len(lines) and lines[i].strip() != "=======":
+                s.append(lines[i]); i += 1
+            i += 1
+            while i < len(lines) and lines[i].strip() != ">>>>>>> REPLACE":
+                r.append(lines[i]); i += 1
+            blocks.append((last, "\n".join(s), "\n".join(r)))
+        elif ln.strip() and not ln.strip().startswith("```"):
+            last = ln.strip().strip("`*:").strip()
+        i += 1
+    return blocks
+
+
+def strip_blocks(text: str) -> str:
+    had_edits = "<<<<<<< SEARCH" in text
+    text = re.sub(r"<<<<<<< SEARCH\n.*?>>>>>>> REPLACE\n?", "(edit)\n", text, flags=re.S)
+    text = re.sub(r"^NEED:.*$", "", text, flags=re.M)
+    if had_edits:   # the fences around edit blocks are noise; real code fences in answers stay
+        text = re.sub(r"^```\w*\s*$", "", text, flags=re.M)
+    return text.strip()
+
+
+def compute_edit(root: Path, rel: str, search: str, replace: str):
+    p = (root / rel).resolve()
+    if root not in p.parents:
+        return None, None, "path outside project"
+    old = p.read_text() if p.exists() else None
+    if not search.strip():
+        if old is None:
+            return None, replace + "\n", None
+        return old, old + ("" if old.endswith("\n") else "\n") + replace + "\n", None
+    if old is None:
+        return None, None, "file not found"
+    if search in old:
+        return old, old.replace(search, replace, 1), None
+    ol, sl = old.split("\n"), [x.strip() for x in search.split("\n")]
+    n = len(sl)
+    for k in range(len(ol) - n + 1):
+        if [x.strip() for x in ol[k:k + n]] == sl:
+            return old, "\n".join(ol[:k] + replace.split("\n") + ol[k + n:]), None
+    return old, None, "SEARCH text not found"
+
+
+# ------------------------------------------------------------------ session
+class Session:
+    """One project: its context files, history, undo stack and requests."""
+
+    def __init__(self, cfg: Config, root):
+        self.cfg = cfg
+        self.root = Path(root).resolve()
+        self.files: set = set()
+        self.history: list = []
+        self.undo_stack: list = []
+        self.use_map = True
+        self.cancel = False
+        self.last = (0, 0, 0)       # in, out, cached
+        self.total = [0, 0]
+        self._outlines: dict = {}
+
+    # -- files
+    def repo_files(self):
+        return repo_files(self.root)
+
+    def safe(self, rel):
+        p = (self.root / rel).resolve()
+        return p if (self.root in p.parents and p.is_file()) else None
+
+    def _outline(self, f):
+        p = self.root / f
+        mt = p.stat().st_mtime
+        c = self._outlines.get(f)
+        if not c or c[0] != mt:
+            c = self._outlines[f] = (mt, outline(p) if p.suffix in CODE_EXT else [])
+        return c[1]
+
+    def repo_map(self):
+        budget, out, size = self.cfg["map_tokens"] * 4, [], 0
+        for f in self.repo_files():
+            if f in self.files or not (self.root / f).exists() or (self.root / f).suffix not in CODE_EXT:
+                continue
+            block = f + ":\n" + "".join(f"  {s}\n" for s in self._outline(f))
+            if size + len(block) > budget:
+                out.append("...(map truncated)\n")
+                break
+            out.append(block)
+            size += len(block)
+        return "".join(out)
+
+    def context_files(self):
+        limit = self.cfg["full_repo_tokens"]
+        if limit:
+            allf = [f for f in self.repo_files() if (self.root / f).suffix in CODE_EXT]
+            if sum((self.root / f).stat().st_size for f in allf) // 4 <= limit:
+                return sorted(set(allf) | self.files)
+        return sorted(self.files)
+
+    def autoselect(self, text):
+        """Pick likely files from the prompt, locally - zero extra tokens."""
+        words = {w.strip(".") for w in re.findall(r"[\w./-]{3,}", text.lower())}
+        scores = {}
+        for f in self.repo_files():
+            p = self.root / f
+            if f in self.files or p.suffix not in TEXT_EXT or not p.exists() or p.stat().st_size > 60_000:
+                continue
+            low, base, stem = f.lower(), Path(f).name.lower(), Path(f).stem.lower()
+            s = 0
+            if low in words or base in words:
+                s += 10
+            elif len(stem) >= 4 and stem in words:
+                s += 6
+            for line in self._outline(f):
+                n = symbol_name(line)
+                if n and len(n) >= 4 and n.lower() in words:
+                    s += 2
+            if s:
+                scores[f] = s
+        return [f for f, _ in sorted(scores.items(), key=lambda x: -x[1])[:5]]
+
+    # -- prompt
+    def system_message(self, ask=False):
+        parts = [ASK_PROMPT if ask else EDIT_PROMPT]
+        if self.use_map and (m := self.repo_map()):
+            parts.append("<repo_map>\n" + m + "</repo_map>")
+        body = []
+        for f in self.context_files():
+            try:
+                body.append(f"{f}\n```\n{(self.root / f).read_text(errors='replace')}\n```")
+            except Exception:
+                pass
+        if body:
+            parts.append("<files>\n" + "\n".join(body) + "\n</files>")
+        return "\n\n".join(parts)
+
+    def build_messages(self, text, ask):
+        msgs = [{"role": "system", "content": self.system_message(ask)}]
+        for role, content in self.history[-self.cfg["history_turns"] * 2:]:
+            msgs.append({"role": role, "content": content})
+        msgs.append({"role": "user", "content": text})
+        return msgs
+
+    # -- network
+    def _stream(self, messages):
+        prov, _, name = self.cfg["model"].partition("/")
+        p = self.cfg["providers"].get(prov)
+        if not p:
+            raise RuntimeError(f"unknown provider '{prov}' - pick a model first")
+        if not self.cfg.connected(prov):
+            raise RuntimeError(f"no API key for {prov} - add one in Settings")
+        headers = {"Authorization": "Bearer " + self.cfg.key(prov)} if self.cfg.key(prov) else {}
+        level = self.cfg["thinking"]
+        use = {"usage": True, "think": level != "auto"}
+        for _ in range(3):
+            body = {"model": name, "messages": messages, "stream": True}
+            if use["usage"]:
+                body["stream_options"] = {"include_usage": True}
+            if use["think"]:
+                body["reasoning_effort"] = ("minimal" if prov == "openai" else "none") if level == "off" else level
+            with httpx.stream("POST", p["base_url"].rstrip("/") + "/chat/completions", json=body,
+                              headers=headers, timeout=httpx.Timeout(30.0, read=None)) as r:
+                if r.status_code != 200:
+                    r.read()
+                    t = r.text
+                    if r.status_code == 400:      # provider dislikes an optional field: drop it, retry
+                        if use["usage"] and "stream_options" in t:
+                            use["usage"] = False
+                            continue
+                        if use["think"] and "reasoning" in t.lower():
+                            use["think"] = False
+                            continue
+                    raise RuntimeError(f"HTTP {r.status_code}: {t[:300]}")
+                for line in r.iter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        return
+                    obj = json.loads(data)
+                    if obj.get("usage"):
+                        yield "usage", obj["usage"]
+                    for ch in obj.get("choices") or []:
+                        if d := (ch.get("delta") or {}).get("content"):
+                            yield "text", d
+                return
+
+    def _request(self, text, ask, on_delta):
+        msgs = self.build_messages(text, ask)
+        buf, usage = "", {}
+        for kind, val in self._stream(msgs):
+            if self.cancel:
+                break
+            if kind == "usage":
+                usage = val
+            else:
+                buf += val
+                if on_delta:
+                    on_delta(buf)
+        i = usage.get("prompt_tokens") or est_tokens(json.dumps(msgs))
+        o = usage.get("completion_tokens") or est_tokens(buf)
+        c = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0
+        return buf, (i, o, c)
+
+    # -- the one public call
+    def turn(self, text, ask=False, on_delta=None, on_note=None):
+        """Blocking. Returns {"text", "edits", "usage"}. Run it in a thread."""
+        note = on_note or (lambda s: None)
+        self.cancel = False
+        if self.cfg["auto_files"]:
+            added = self.autoselect(text)
+            if added:
+                self.files.update(added)
+                note("auto-added " + ", ".join(added))
+        tin = tout = tcached = 0
+        buf = ""
+        for _ in range(3):                      # at most 2 extra rounds for NEED requests
+            buf, (i, o, c) = self._request(text, ask, on_delta)
+            tin, tout, tcached = tin + i, tout + o, tcached + c
+            needs = [f for f in re.findall(r"^NEED:\s*(\S+)", buf, re.M)
+                     if self.safe(f) and f not in self.files]
+            if needs and not ask and not parse_blocks(buf) and not self.cancel:
+                if self.cfg["auto_files"]:
+                    self.files.update(needs)
+                    note("model asked for " + ", ".join(needs) + " - added, retrying")
+                    continue
+                note("model wants: " + ", ".join(needs) + " (auto-select is off; add them)")
+            break
+        self.last = (tin, tout, tcached)
+        self.total[0] += tin
+        self.total[1] += tout
+        if self.cancel:
+            note("stopped")
+            return {"text": strip_blocks(buf), "edits": [], "usage": self.last}
+        edits = [] if ask else self.apply(buf)
+        collapsed = re.sub(r"<<<<<<< SEARCH\n.*?>>>>>>> REPLACE\n?", "[edit applied]\n", buf, flags=re.S)
+        self.history += [("user", text), ("assistant", collapsed[:700])]
+        return {"text": strip_blocks(buf), "edits": edits, "usage": self.last}
+
+    def apply(self, buf):
+        results, undo = [], []
+        for rel, search, replace in parse_blocks(buf):
+            old, new, err = compute_edit(self.root, rel, search, replace)
+            if err:
+                results.append({"path": rel, "err": err, "diff": "", "created": False})
+                continue
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(new)
+            undo.append((rel, old))
+            self.files.add(rel)
+            _files_cache.pop(self.root, None)
+            diff = "".join(difflib.unified_diff((old or "").splitlines(True), new.splitlines(True),
+                                                rel, rel, n=2))
+            results.append({"path": rel, "err": None, "diff": diff, "created": old is None})
+        if undo:
+            self.undo_stack.append(undo)
+        return results
+
+    def undo_last(self):
+        if not self.undo_stack:
+            return 0
+        batch = self.undo_stack.pop()
+        for rel, old in batch:
+            p = self.root / rel
+            p.unlink(missing_ok=True) if old is None else p.write_text(old)
+        _files_cache.pop(self.root, None)
+        return len(batch)
+
+    def status(self):
+        i, o, c = self.last
+        return (f"{self.cfg['model']} | think {self.cfg['thinking']} | files {len(self.files)} | "
+                f"ctx ~{est_tokens(self.system_message())} tok | last {i} in ({c} cached) / {o} out | "
+                f"session {self.total[0]} in / {self.total[1]} out")
+
+    def status_short(self):
+        i, o, c = self.last
+        return f"ctx ~{est_tokens(self.system_message())} · last {i}↑ {o}↓" + (f" ({c} cached)" if c else "")
+
+
+# ------------------------------------------------------------------ autocomplete (shared)
+def suggest(cfg: Config, session: Session, value: str):
+    """-> [(completion, label, description)] for the command box."""
+    if not value.startswith("/"):
+        return []
+    if " " not in value:
+        return [(c + (" " if a else ""), c, f"{a}  {d}".strip()) for c, a, d in COMMANDS
+                if c.startswith(value)]
+    cmd = value.split(" ", 1)[0]
+    head = value[:value.rfind(" ") + 1]
+    part = value[len(head):].lower()
+    if cmd == "/add":
+        pool = [f for f in session.repo_files() if f not in session.files]
+    elif cmd == "/drop":
+        pool = sorted(session.files)
+    elif cmd == "/model":
+        pool = [m for m, _ in cfg.model_choices()]
+    elif cmd == "/think":
+        pool = THINK_LEVELS
+    elif cmd in ("/connect", "/fetch"):
+        pool = list(cfg["providers"])
+    else:
+        return []
+    hits = sorted((p for p in pool if part in p.lower()), key=lambda p: (not p.lower().startswith(part), p))
+    return [(head + p, p, "") for p in hits[:8]]
