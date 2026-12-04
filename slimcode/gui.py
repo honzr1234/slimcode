@@ -343,16 +343,16 @@ class CodeView(Gtk.Box):
 
 # ====================================================================== model panel (inline, not a popup)
 class ModelPanel(Gtk.Box):
-    def __init__(self, page):
+    def __init__(self, win):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.add_css_class("panel")
-        self.page = page
+        self.win = win
         top = hbox(6)
         self.search = Gtk.Entry(placeholder_text="Search models, or type provider/model and press Enter", hexpand=True)
         self.search.connect("changed", lambda *_: self.fill())
         self.search.connect("activate", lambda *_: self._custom())
         top.append(self.search)
-        top.append(btn("Providers & keys →", page.win.show_settings, ["link"]))
+        top.append(btn("Providers & keys →", win.show_settings, ["link"]))
         self.list = vbox(2)
         self.append(top)
         self.append(Gtk.ScrolledWindow(min_content_height=60, max_content_height=300, propagate_natural_height=True,
@@ -361,7 +361,7 @@ class ModelPanel(Gtk.Box):
 
     def fill(self):
         clear(self.list)
-        cfg, q = self.page.win.cfg, self.search.get_text().strip().lower()
+        cfg, q = self.win.cfg, self.search.get_text().strip().lower()
         last = None
         for name, ok in cfg.model_choices():
             if q and q not in name.lower():
@@ -380,13 +380,13 @@ class ModelPanel(Gtk.Box):
             row = hbox(8)
             row.append(lbl(("✓ " if name == cfg["model"] else "   ") + name.split("/", 1)[1], hexpand=True))
             b.set_child(row)
-            b.connect("clicked", lambda *_, n=name: self.page.win.set_model(n))
+            b.connect("clicked", lambda *_, n=name: self.win.set_model(n))
             self.list.append(b)
 
     def _custom(self):
         v = self.search.get_text().strip()
         if "/" in v:
-            self.page.win.set_model(v)
+            self.win.set_model(v)
 
 
 # ====================================================================== project page
@@ -398,7 +398,7 @@ class ProjectPage(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.win, self.root = win, Path(root).resolve()
         self.session = Session(win.cfg, self.root)
-        self.busy, self.ask_mode = False, False
+        self.busy, self.ask_mode, self.last_req = False, False, None
         self.sugg, self.sugg_idx, self.sugg_btns = [], 0, []
         self.code_views, self.tab_widgets = {}, {}
         self.files_panel, self.map_panel = FilesPanel(self), MapPanel(self)
@@ -477,7 +477,7 @@ class ProjectPage(Gtk.Box):
         outer = vbox(8, margin_start=24, margin_end=24, margin_bottom=16)
         self.sug_box = vbox(0, css=["panel"])
         self.sug_rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP, child=self.sug_box)
-        self.model_panel = ModelPanel(self)
+        self.model_panel = ModelPanel(self.win)
         self.model_rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP, child=self.model_panel)
 
         card = vbox(2, css=["composer"])
@@ -707,12 +707,26 @@ class ProjectPage(Gtk.Box):
     def submit(self, text, ask=False):
         if self.busy:
             return
+        self.last_req = (text, ask)
         self.add_user(text)
         box, live = self.add_bot()
+        self._start(text, ask, box, live)
+
+    def _start(self, text, ask, box, live):
         self.busy = True
         self.send_btn.set_visible(False)
         self.stop_btn.set_visible(True)
         threading.Thread(target=self._worker, args=(text, ask, box, live), daemon=True).start()
+
+    def retry(self, text, ask, box):
+        """Manual retry: reuse the failed reply slot, no duplicate user bubble."""
+        if self.busy:
+            return
+        clear(box)
+        live = text_body("thinking…")
+        live.add_css_class("dim")
+        box.append(live)
+        self._start(text, ask, box, live)
 
     def _worker(self, text, ask, box, live):
         last = [0.0]
@@ -725,20 +739,23 @@ class ProjectPage(Gtk.Box):
         try:
             res = self.session.turn(text, ask, delta, lambda s: ui(self.add_note, s))
         except Exception as e:
-            ui(self._done, box, None, str(e))
+            ui(self._done, box, None, str(e), text, ask)
             return
-        ui(self._done, box, res, None)
+        ui(self._done, box, res, None, text, ask)
 
-    def _done(self, box, res, err):
+    def _done(self, box, res, err, text="", ask=False):
         self.busy = False
         self.send_btn.set_visible(True)
         self.stop_btn.set_visible(False)
         if err:
             clear(box)
             box.append(lbl("Request failed", ["bold"]))
-            self.add_note(err, "err")
+            box.append(lbl(err, ["err", "small"], wrap=True, selectable=True, max_width_chars=100))
+            row = hbox(8)
+            row.append(btn("↻ Retry", lambda: self.retry(text, ask, box), ["chip", "on"], "Send the same request again"))
             if "API key" in err:
-                self.add_note("Open Settings (⚙) to add one.", "dim")
+                row.append(btn("Open Settings", self.win.show_settings, ["link"]))
+            box.append(row)
         else:
             self.render_reply(box, res["text"] or "(no text)")
             for e in res["edits"]:
@@ -811,6 +828,11 @@ class ProjectPage(Gtk.Box):
         elif cmd == "/clear":
             s.history.clear()
             self.add_note("history cleared")
+        elif cmd == "/retry":
+            if self.last_req:
+                self.submit(*self.last_req)
+            else:
+                self.add_note("nothing to retry")
         elif cmd == "/help":
             self.add_note("\n".join(f"{c} {a}   {d}" for c, a, d in COMMANDS))
         else:
@@ -828,8 +850,13 @@ class Home(Gtk.Box):
         self.append(lbl("What are we building?", ["h1"], halign=Gtk.Align.CENTER))
         self.sub = lbl("", ["dim"], halign=Gtk.Align.CENTER)
         self.append(self.sub)
+        self.model_panel = ModelPanel(win)
+        self.model_rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP, child=self.model_panel)
+        self.model_rev.set_size_request(760, -1)
+        self.append(self.model_rev)
+
         card = vbox(6, css=["composer"])
-        card.set_size_request(680, -1)
+        card.set_size_request(760, -1)
         self.entry = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=12, bottom_margin=6,
                                   left_margin=14, right_margin=14)
         kc = Gtk.EventControllerKey()
@@ -838,18 +865,39 @@ class Home(Gtk.Box):
         self.entry.add_controller(kc)
         card.append(Gtk.ScrolledWindow(min_content_height=90, max_content_height=240, propagate_natural_height=True,
                                        child=self.entry, hscrollbar_policy=Gtk.PolicyType.NEVER))
-        row = hbox(8, margin_start=10, margin_end=10, margin_bottom=10)
-        self.hint = lbl("", ["dim", "small"], hexpand=True)
-        row.append(self.hint)
-        row.append(btn("Start project ↑", self.start, ["accent"]))
-        card.append(row)
+        bar = hbox(6, margin_start=10, margin_end=10, margin_bottom=10)
+        self.model_btn = btn("", self.toggle_model_panel, ["chip"], "Choose model")
+        bar.append(self.model_btn)
+        bar.append(lbl("Thinking", ["dim", "small"], margin_start=6))
+        self.think_btns = {}
+        for lv in THINK_LEVELS:
+            b = btn(THINK_LABELS[lv], lambda lv=lv: win.set_thinking(lv), ["chip"])
+            self.think_btns[lv] = b
+            bar.append(b)
+        bar.append(Gtk.Box(hexpand=True))
+        self.key_lbl = lbl("", ["small", "err"])
+        bar.append(self.key_lbl)
+        bar.append(btn("Start project ↑", self.start, ["accent"]))
+        card.append(bar)
         self.append(card)
         self.recent = vbox(2, margin_top=10)
-        self.recent.set_size_request(680, -1)
+        self.recent.set_size_request(760, -1)
         self.append(self.recent)
         self.refresh()
 
+    def toggle_model_panel(self):
+        show = not self.model_rev.get_reveal_child()
+        self.model_rev.set_reveal_child(show)
+        if show:
+            self.model_panel.fill()
+            self.model_panel.search.grab_focus()
+        else:
+            self.entry.grab_focus()
+
     def _key(self, ctl, keyval, keycode, state):
+        if keyval == Gdk.KEY_Escape:
+            self.model_rev.set_reveal_child(False)
+            return True
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and not state & Gdk.ModifierType.SHIFT_MASK:
             self.start()
             return True
@@ -862,11 +910,16 @@ class Home(Gtk.Box):
             b.set_text("", -1)
             self.win.start_from_prompt(text)
 
-    def refresh(self):
+    def refresh(self, focus=False):
         cfg = self.win.cfg
         self.sub.set_text("Describe it - slimcode creates the project folder for you in "
                           + cfg["workspace"].replace(str(Path.home()), "~"))
-        self.hint.set_text(f"{cfg['model']} · thinking {cfg['thinking']}  (change in a project or Settings)")
+        self.model_btn.set_label(cfg["model"] + "  ▾")
+        for lv, b in self.think_btns.items():
+            set_on(b, cfg["thinking"] == lv)
+        prov = cfg["model"].partition("/")[0]
+        self.key_lbl.set_text("" if cfg.connected(prov) else f"needs {prov} API key")
+        self.model_panel.fill()
         clear(self.recent)
         items = list_projects(cfg)[:6]
         if items:
@@ -881,7 +934,8 @@ class Home(Gtk.Box):
             b.set_child(r)
             b.connect("clicked", lambda *_, p=path: self.win.open_project(p))
             self.recent.append(b)
-        self.entry.grab_focus()
+        if focus:
+            self.entry.grab_focus()
 
 
 def stepper(value, lo, hi, step, on_change):
@@ -981,6 +1035,8 @@ class Settings(Gtk.ScrolledWindow):
                              stepper(cfg["map_tokens"], 0, 8000, 250, setter("map_tokens"))))
         card.append(self.row("History turns", "Past exchanges re-sent with each prompt",
                              stepper(cfg["history_turns"], 0, 20, 1, setter("history_turns"))))
+        card.append(self.row("Auto-retry failed requests", "Extra attempts after a network error or a 429/5xx reply (0 = off)",
+                             stepper(cfg["retries"], 0, 5, 1, setter("retries"))))
         card.append(self.row("Send whole repo below (tokens)", "0 = off. Handy for big-context models like Gemini",
                              stepper(cfg["full_repo_tokens"], 0, 500000, 5000, setter("full_repo_tokens"))))
         col.append(card)
@@ -1062,7 +1118,7 @@ class Window(Gtk.ApplicationWindow):
         self._load_theme(cfg["theme"])
 
         # own title bar (no GNOME header bar)
-        bar = hbox(6, css=["titlebar"])
+        bar = hbox(6, css=["appbar"])
         bar.append(btn("☰", self.toggle_sidebar, tip="Toggle sidebar (Ctrl+B)"))
         bar.append(lbl("Slim Code", ["bold"], margin_start=4))
         self.crumb = lbl("", ["dim"])
@@ -1100,6 +1156,8 @@ class Window(Gtk.ApplicationWindow):
         last = cfg["last"]
         if last and Path(last).is_dir():
             self.open_project(last)
+        else:
+            self.home.refresh(True)
 
     # ---------------------------------------------------------------- theme
     def _load_theme(self, key):
@@ -1147,7 +1205,7 @@ class Window(Gtk.ApplicationWindow):
         GLib.timeout_add(ms, lambda: (self.toast_rev.set_reveal_child(False), False)[1])
 
     def go_home(self):
-        self.home.refresh()
+        self.home.refresh(True)
         self.current = None
         self.crumb.set_text("")
         self.main.set_visible_child_name("home")
@@ -1217,6 +1275,7 @@ class Window(Gtk.ApplicationWindow):
         self.cfg.save()
         for p in self.pages.values():
             p.model_rev.set_reveal_child(False)
+        self.home.model_rev.set_reveal_child(False)
         self.refresh_pages()
         if not self.cfg.connected(prov):
             self.toast(f"Add an API key for {prov}")

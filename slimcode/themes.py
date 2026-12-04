@@ -24,7 +24,12 @@ window, window * { font-family: "Inter", "Noto Sans", "Cantarell", sans-serif; f
 window { background-color: @bg; color: @fg; }
 .mono, .mono *, textview.mono text { font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace; font-size: 12px; }
 
-.titlebar { background-color: @side; border-bottom: 1px solid @border; padding: 4px 8px; }
+windowhandle, .titlebar { background-color: @side; padding: 0; margin: 0; border: none; box-shadow: none; border-radius: 0; }
+.appbar { background-color: @side; border-bottom: 1px solid @border; padding: 0 6px 0 10px; min-height: 40px; }
+.appbar button { min-height: 28px; min-width: 28px; padding: 0 8px; }
+windowcontrols { margin: 0; padding: 0; }
+windowcontrols button { border-radius: 6px; min-width: 30px; }
+windowcontrols button.close:hover { background-color: @err; color: #ffffff; }
 .sidebar { background-color: @side; border-right: 1px solid @border; }
 
 button { background: none; background-color: transparent; border: 1px solid transparent; box-shadow: none;

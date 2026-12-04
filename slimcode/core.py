@@ -37,6 +37,7 @@ DEFAULTS = {
     "auto_files": True,      # pick files from the prompt locally + honour NEED requests
     "map_tokens": 1000,      # budget for the symbol map
     "history_turns": 6,
+    "retries": 2,            # extra attempts after a network error / 429 / 5xx (0 = off)
     "full_repo_tokens": 0,   # >0: send the whole repo if it is smaller than this many tokens
 }
 THINK_LEVELS = ["auto", "off", "low", "medium", "high"]
@@ -77,6 +78,7 @@ COMMANDS = [
     ("/map", "", "toggle the repo map"),
     ("/ask", "<question>", "ask without editing files"),
     ("/undo", "", "revert the last edits"),
+    ("/retry", "", "resend the last request"),
     ("/clear", "", "forget chat history"),
     ("/help", "", "show commands"),
 ]
@@ -302,6 +304,18 @@ def compute_edit(root: Path, rel: str, search: str, replace: str):
 
 
 # ------------------------------------------------------------------ session
+RETRY_CODES = {408, 409, 425, 429, 500, 502, 503, 504, 529}
+NET_ERRORS = (getattr(httpx, "TransportError", OSError), OSError)
+
+
+class RequestError(RuntimeError):
+    """A failed model request. retryable=True for network problems, 429 and 5xx."""
+
+    def __init__(self, msg, retryable=False, retry_after=None):
+        super().__init__(msg)
+        self.retryable, self.retry_after = retryable, retry_after
+
+
 class Session:
     """One project: its context files, history, undo stack and requests."""
 
@@ -409,38 +423,63 @@ class Session:
         headers = {"Authorization": "Bearer " + self.cfg.key(prov)} if self.cfg.key(prov) else {}
         level = self.cfg["thinking"]
         use = {"usage": True, "think": level != "auto"}
-        for _ in range(3):
-            body = {"model": name, "messages": messages, "stream": True}
-            if use["usage"]:
-                body["stream_options"] = {"include_usage": True}
-            if use["think"]:
-                body["reasoning_effort"] = ("minimal" if prov == "openai" else "none") if level == "off" else level
-            with httpx.stream("POST", p["base_url"].rstrip("/") + "/chat/completions", json=body,
-                              headers=headers, timeout=httpx.Timeout(30.0, read=None)) as r:
-                if r.status_code != 200:
-                    r.read()
-                    t = r.text
-                    if r.status_code == 400:      # provider dislikes an optional field: drop it, retry
-                        if use["usage"] and "stream_options" in t:
-                            use["usage"] = False
+        try:
+            for _ in range(3):
+                body = {"model": name, "messages": messages, "stream": True}
+                if use["usage"]:
+                    body["stream_options"] = {"include_usage": True}
+                if use["think"]:
+                    body["reasoning_effort"] = ("minimal" if prov == "openai" else "none") if level == "off" else level
+                with httpx.stream("POST", p["base_url"].rstrip("/") + "/chat/completions", json=body,
+                                  headers=headers, timeout=httpx.Timeout(30.0, read=None)) as r:
+                    if r.status_code != 200:
+                        r.read()
+                        t = r.text
+                        if r.status_code == 400:      # provider dislikes an optional field: drop it, retry
+                            if use["usage"] and "stream_options" in t:
+                                use["usage"] = False
+                                continue
+                            if use["think"] and "reasoning" in t.lower():
+                                use["think"] = False
+                                continue
+                        wait = None
+                        try:
+                            wait = min(30, int(float(getattr(r, "headers", {}).get("retry-after", ""))))
+                        except (ValueError, TypeError, AttributeError):
+                            pass
+                        raise RequestError(f"HTTP {r.status_code}: {t[:300]}", r.status_code in RETRY_CODES, wait)
+                    for line in r.iter_lines():
+                        if not line.startswith("data:"):
                             continue
-                        if use["think"] and "reasoning" in t.lower():
-                            use["think"] = False
-                            continue
-                    raise RuntimeError(f"HTTP {r.status_code}: {t[:300]}")
-                for line in r.iter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        return
-                    obj = json.loads(data)
-                    if obj.get("usage"):
-                        yield "usage", obj["usage"]
-                    for ch in obj.get("choices") or []:
-                        if d := (ch.get("delta") or {}).get("content"):
-                            yield "text", d
-                return
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            return
+                        obj = json.loads(data)
+                        if obj.get("usage"):
+                            yield "usage", obj["usage"]
+                        for ch in obj.get("choices") or []:
+                            if d := (ch.get("delta") or {}).get("content"):
+                                yield "text", d
+                    return
+        except NET_ERRORS as e:
+            raise RequestError(f"connection problem: {e}", True) from e
+
+    def _request_retry(self, text, ask, on_delta, note):
+        """Auto-retry transient failures (network, 429, 5xx) with a short back-off."""
+        tries = max(0, int(self.cfg["retries"])) + 1
+        for attempt in range(tries):
+            try:
+                return self._request(text, ask, on_delta)
+            except RequestError as e:
+                if not e.retryable or attempt == tries - 1 or self.cancel:
+                    raise
+                wait = e.retry_after or (2, 6, 12, 20, 30)[min(attempt, 4)]
+                note(f"{str(e)[:110]} - retrying in {wait}s ({attempt + 1}/{tries - 1})")
+                for _ in range(wait * 10):
+                    if self.cancel:
+                        return "", (0, 0, 0)
+                    time.sleep(0.1)
+        return "", (0, 0, 0)
 
     def _request(self, text, ask, on_delta):
         msgs = self.build_messages(text, ask)
@@ -472,7 +511,7 @@ class Session:
         tin = tout = tcached = 0
         buf = ""
         for _ in range(3):                      # at most 2 extra rounds for NEED requests
-            buf, (i, o, c) = self._request(text, ask, on_delta)
+            buf, (i, o, c) = self._request_retry(text, ask, on_delta, note)
             tin, tout, tcached = tin + i, tout + o, tcached + c
             needs = [f for f in re.findall(r"^NEED:\s*(\S+)", buf, re.M)
                      if self.safe(f) and f not in self.files]

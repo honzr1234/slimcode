@@ -152,6 +152,7 @@ class SlimTUI(App):
         self.cfg = Config()
         self.session = Session(self.cfg, root)
         self.sugg = []
+        self.last_req = None
 
     def compose(self) -> ComposeResult:
         yield Static(f" Slim Code · {self.session.root.name}", id="title")
@@ -243,6 +244,7 @@ class SlimTUI(App):
         if ask:
             text = text[5:]
         self.say(Text("❯ " + text, style="bold #d97757"), "you")
+        self.last_req = (text, ask)
         w = self.say(Text("thinking…", style="dim"))
         self.run_turn(text, ask, w)
 
@@ -307,6 +309,12 @@ class SlimTUI(App):
         elif cmd == "/clear":
             s.history.clear()
             self.say("[yellow]history cleared[/]")
+        elif cmd == "/retry":
+            if self.last_req:
+                w = self.say(Text("retrying…", style="dim"))
+                self.run_turn(*self.last_req, w)
+            else:
+                self.say("[dim]nothing to retry[/]")
         elif cmd == "/help":
             self.say("\n".join(f"[b #d97757]{c}[/] {a}  [dim]{d}[/]" for c, a, d in COMMANDS))
         else:
@@ -363,7 +371,7 @@ class SlimTUI(App):
         try:
             res = self.session.turn(text, ask, delta, lambda s: ui(self.say, Text(s, style="dim")))
         except Exception as e:
-            ui(widget.update, Text(f"error: {e}", style="red"))
+            ui(widget.update, Text(f"error: {e}   (type /retry to send it again)", style="red"))
             return
         ui(widget.update, Markdown(res["text"] or "(no text)"))
         for e in res["edits"]:

@@ -14,14 +14,14 @@ A token-frugal AI coding agent with its own desktop app (GTK4) and a terminal UI
 ### Arch (AUR)
 Put this repo on GitHub, edit `url=` in `PKGBUILD`, then either submit `slimcode-git` to the AUR or:
 ```
-git clone https://github.com/honzr1234/slimcode && cd slimcode
+git clone https://github.com/YOURUSER/slimcode && cd slimcode
 makepkg -si
 ```
 With an AUR helper once published: `yay -S slimcode-git`
 
 ### Any distro (no root)
 ```
-git clone https://github.com/honzr1234/slimcode && cd slimcode
+git clone https://github.com/YOURUSER/slimcode && cd slimcode
 ./install.sh --deps     # installs GTK4/PyGObject/httpx via pacman, apt, dnf or zypper
 ```
 Uninstall: `./install.sh --uninstall`
