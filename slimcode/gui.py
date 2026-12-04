@@ -3,6 +3,7 @@
 Left sidebar: Projects / Files / Map. Main area: Chat tab + code tabs per project.
 Bottom of the chat: model chip, thinking level, toggles. Settings is a page, not a popup.
 """
+import math
 import re
 import sys
 import threading
@@ -22,8 +23,8 @@ try:
 except Exception:
     HAS_SOURCE = False
 
-from .core import (CODE_EXT, COMMANDS, IGNORE, THINK_LEVELS, Config, Session,  # noqa: E402
-                   list_projects, new_project, suggest, symbol_name)
+from .core import (COMMANDS, IGNORE, THINK_LEVELS, Config, Session,  # noqa: E402
+                   build_graph, list_projects, new_project, suggest)
 from .themes import ORDER, THEMES, build_css  # noqa: E402
 
 APP_ID = "dev.slimcode.App"
@@ -83,6 +84,32 @@ def set_on(widget, on):
 def text_body(text, wrap=True):
     return Gtk.Label(label=text, xalign=0, selectable=True, wrap=wrap,
                      wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=100)
+
+
+def collapsible(title, body, expanded=False, extras=(), css="codeblock"):
+    """Header row that folds the body away - code and diffs in chat start collapsed so they take no room."""
+    card = vbox(0, css=[css])
+    rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN, reveal_child=expanded, child=body)
+    arrow = lbl("▾" if expanded else "▸", ["dim"])
+    inner = hbox(8)
+    inner.append(arrow)
+    inner.append(lbl(title, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+    head_btn = Gtk.Button(hexpand=True)
+    head_btn.add_css_class("rowbtn")
+    head_btn.set_child(inner)
+
+    def toggle():
+        v = not rev.get_reveal_child()
+        rev.set_reveal_child(v)
+        arrow.set_text("▾" if v else "▸")
+    head_btn.connect("clicked", lambda *_: toggle())
+    head = hbox(4)
+    head.append(head_btn)
+    for e in extras:
+        head.append(e)
+    card.append(head)
+    card.append(rev)
+    return card
 
 
 # ====================================================================== sidebar panels
@@ -149,53 +176,316 @@ class FilesPanel(Gtk.Box):
         self.refresh()
 
 
-class MapPanel(Gtk.Box):
-    """Symbol map of the whole project: files > classes/functions. Click a symbol to jump to it."""
+def _rgb(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+EXTRA_COLORS = ["#c678dd", "#e5c07b", "#56b6c2", "#98c379", "#e06c75", "#61afef"]
+
+
+class Web(Gtk.DrawingArea):
+    """The project as a spiderweb: files are nodes, imports are strands. Click a node to open the file."""
 
     def __init__(self, page):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        super().__init__(hexpand=True, vexpand=True)
+        self.set_size_request(120, 160)
+        self.page = page
+        self.nodes, self.edges, self.adj, self.dirs = [], [], [], []
+        self.scale, self.ox, self.oy = 1.0, 0.0, 0.0
+        self.auto_fit, self.hover, self.drag, self.timer, self.ticks = True, -1, None, 0, 0
+        self.mx = self.my = 0.0
+        self.set_draw_func(self._draw)
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self._dbegin)
+        drag.connect("drag-update", self._dupdate)
+        drag.connect("drag-end", self._dend)
+        self.add_controller(drag)
+        sc = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL)
+        sc.connect("scroll", self._scroll)
+        self.add_controller(sc)
+        mo = Gtk.EventControllerMotion()
+        mo.connect("motion", self._motion)
+        mo.connect("leave", lambda *_: self._set_hover(-1))
+        self.add_controller(mo)
+        self.connect("destroy", lambda *_: self._stop())
+
+    # ---- data + physics
+    def set_graph(self, g):
+        n = len(g["nodes"])
+        self.nodes = []
+        for i, nd in enumerate(g["nodes"]):
+            ang, rad = i * 2.399963, 40.0 * math.sqrt(i + 1)      # sunflower spiral start: even and deterministic
+            self.nodes.append(dict(id=nd["id"], x=math.cos(ang) * rad, y=math.sin(ang) * rad, vx=0.0, vy=0.0,
+                                   size=nd["size"], syms=nd["syms"], dir=nd["dir"], pinned=False, r=5.0))
+        self.edges = g["edges"]
+        self.adj = [[] for _ in range(n)]
+        for a, b in self.edges:
+            self.adj[a].append(b)
+            self.adj[b].append(a)
+        self.dirs = sorted({nd["dir"] for nd in self.nodes})
+        for i, nd in enumerate(self.nodes):
+            nd["r"] = min(15.0, 4.0 + math.sqrt(nd["size"] / 2500.0) + 0.7 * len(self.adj[i]))
+        self.auto_fit, self.ticks, self.hover = True, 0, -1
+        self._start()
+        self.queue_draw()
+
+    def _start(self):
+        if not self.timer:
+            self.timer = GLib.timeout_add(33, self._tick)
+
+    def _stop(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+
+    def _tick(self):
+        if not self.nodes:
+            self.timer = 0
+            return False
+        speed = 0.0
+        for _ in range(2 if len(self.nodes) <= 90 else 1):
+            speed = self._step()
+        self.ticks += 1
+        if self.auto_fit and self.ticks % 4 == 0:
+            self._fit()
+        self.queue_draw()
+        if self.ticks > 420 or (self.ticks > 60 and speed < 0.03):
+            if self.auto_fit:
+                self._fit()
+            self.timer = 0
+            return False
+        return True
+
+    def _step(self):
+        nodes, n = self.nodes, len(self.nodes)
+        fx, fy = [0.0] * n, [0.0] * n
+        for i in range(n):
+            ax, ay = nodes[i]["x"], nodes[i]["y"]
+            for j in range(i + 1, n):
+                dx, dy = ax - nodes[j]["x"], ay - nodes[j]["y"]
+                d2 = dx * dx + dy * dy + 0.5
+                if d2 > 160000:
+                    continue
+                k = 2200.0 / (d2 * math.sqrt(d2))
+                fx[i] += dx * k
+                fy[i] += dy * k
+                fx[j] -= dx * k
+                fy[j] -= dy * k
+        for a, b in self.edges:
+            dx, dy = nodes[b]["x"] - nodes[a]["x"], nodes[b]["y"] - nodes[a]["y"]
+            d = math.sqrt(dx * dx + dy * dy) + 0.01
+            f = 0.035 * (d - 55.0) / d
+            fx[a] += dx * f
+            fy[a] += dy * f
+            fx[b] -= dx * f
+            fy[b] -= dy * f
+        total = 0.0
+        for i, nd in enumerate(nodes):
+            if nd["pinned"]:
+                nd["vx"] = nd["vy"] = 0.0
+                continue
+            vx = (nd["vx"] + fx[i] - 0.010 * nd["x"]) * 0.80
+            vy = (nd["vy"] + fy[i] - 0.010 * nd["y"]) * 0.80
+            sp = math.hypot(vx, vy)
+            if sp > 12:
+                vx, vy = vx * 12 / sp, vy * 12 / sp
+            nd["vx"], nd["vy"] = vx, vy
+            nd["x"] += vx
+            nd["y"] += vy
+            total += sp
+        return total / max(n, 1)
+
+    def fit(self):
+        self.auto_fit = True
+        self._fit()
+        self.queue_draw()
+
+    def _fit(self):
+        w, h = self.get_width(), self.get_height()
+        if not self.nodes or w < 20 or h < 20:
+            return
+        xs, ys = [nd["x"] for nd in self.nodes], [nd["y"] for nd in self.nodes]
+        bw, bh = max(max(xs) - min(xs), 1.0), max(max(ys) - min(ys), 1.0)
+        self.scale = max(0.1, min((w - 70) / bw, (h - 70) / bh, 2.5))
+        self.ox = w / 2 - (max(xs) + min(xs)) / 2 * self.scale
+        self.oy = h / 2 - (max(ys) + min(ys)) / 2 * self.scale
+
+    # ---- drawing
+    def _draw(self, area, cr, w, h):
+        t = self.page.win.theme
+        fg, acc = _rgb(t["fg"]), _rgb(t["accent"])
+        if not self.nodes:
+            cr.set_source_rgba(*fg, 0.5)
+            cr.set_font_size(13)
+            cr.move_to(w / 2 - 60, h / 2)
+            cr.show_text("No code files yet")
+            return
+        sc, ox, oy, nodes = self.scale, self.ox, self.oy, self.nodes
+        # the web itself: faint rings and spokes around the middle of the project
+        cx = ox + sum(n["x"] for n in nodes) / len(nodes) * sc
+        cy = oy + sum(n["y"] for n in nodes) / len(nodes) * sc
+        maxr, step = math.hypot(w, h), max(40.0 * sc, 24.0)
+        cr.set_line_width(0.7)
+        cr.set_source_rgba(*fg, 0.06)
+        for k in range(1, min(16, int(maxr / step) + 1)):
+            cr.new_sub_path()
+            cr.arc(cx, cy, k * step, 0, 2 * math.pi)
+        cr.stroke()
+        for k in range(14):
+            ang = k * math.pi / 7
+            cr.move_to(cx, cy)
+            cr.line_to(cx + math.cos(ang) * maxr, cy + math.sin(ang) * maxr)
+        cr.stroke()
+
+        hov = self.hover
+        near = (set(self.adj[hov]) | {hov}) if 0 <= hov < len(nodes) else None
+        cr.set_line_width(0.9)
+        cr.set_source_rgba(*fg, 0.22 if near is None else 0.08)
+        for a, b in self.edges:
+            cr.move_to(ox + nodes[a]["x"] * sc, oy + nodes[a]["y"] * sc)
+            cr.line_to(ox + nodes[b]["x"] * sc, oy + nodes[b]["y"] * sc)
+        cr.stroke()
+        if near is not None:
+            cr.set_line_width(1.8)
+            cr.set_source_rgba(*acc, 0.95)
+            for b in self.adj[hov]:
+                cr.move_to(ox + nodes[hov]["x"] * sc, oy + nodes[hov]["y"] * sc)
+                cr.line_to(ox + nodes[b]["x"] * sc, oy + nodes[b]["y"] * sc)
+            cr.stroke()
+
+        palette = [t["accent"], t["info"], t["ok"]] + EXTRA_COLORS
+        didx = {d: i for i, d in enumerate(self.dirs)}
+        cr.set_font_size(11)
+        for i, nd in enumerate(nodes):
+            sx, sy = ox + nd["x"] * sc, oy + nd["y"] * sc
+            rr = max(3.0, nd["r"] * sc ** 0.5)
+            dim = near is not None and i not in near
+            col = _rgb(palette[didx[nd["dir"]] % len(palette)])
+            cr.set_source_rgba(*col, 0.08 if dim else 0.22)
+            cr.new_path()
+            cr.arc(sx, sy, rr * 1.9, 0, 2 * math.pi)
+            cr.fill()
+            cr.set_source_rgba(*col, 0.35 if dim else 1.0)
+            cr.new_path()
+            cr.arc(sx, sy, rr, 0, 2 * math.pi)
+            cr.fill()
+            if i == hov:
+                cr.set_source_rgba(*fg, 0.9)
+                cr.set_line_width(1.6)
+                cr.new_path()
+                cr.arc(sx, sy, rr + 3, 0, 2 * math.pi)
+                cr.stroke()
+            if i == hov or (near and i in near) or rr >= 9 or sc > 1.5:
+                cr.set_source_rgba(*fg, 0.35 if dim else 0.95)
+                cr.move_to(sx + rr + 4, sy + 4)
+                cr.show_text(nd["id"].rsplit("/", 1)[-1])
+
+    # ---- interaction
+    def _hit(self, x, y):
+        best, bd = -1, 1e9
+        for i, nd in enumerate(self.nodes):
+            sx, sy = self.ox + nd["x"] * self.scale, self.oy + nd["y"] * self.scale
+            d = math.hypot(sx - x, sy - y)
+            if d <= max(3.0, nd["r"] * self.scale ** 0.5) + 4 and d < bd:
+                best, bd = i, d
+        return best
+
+    def _set_hover(self, i):
+        if i == self.hover:
+            return
+        self.hover = i
+        if i >= 0:
+            nd = self.nodes[i]
+            tip = nd["id"] + f"\n{len(self.adj[i])} links" + "".join("\n" + s.strip() for s in nd["syms"][:6])
+            self.set_tooltip_text(tip)
+            self.set_cursor_from_name("pointer")
+        else:
+            self.set_tooltip_text(None)
+            self.set_cursor_from_name(None)
+        self.queue_draw()
+
+    def _motion(self, ctl, x, y):
+        self.mx, self.my = x, y
+        if not self.drag:
+            self._set_hover(self._hit(x, y))
+
+    def _scroll(self, ctl, dx, dy):
+        ns = max(0.1, min(6.0, self.scale * 1.12 ** (-dy)))
+        f = ns / self.scale
+        self.ox = self.mx - (self.mx - self.ox) * f
+        self.oy = self.my - (self.my - self.oy) * f
+        self.scale, self.auto_fit = ns, False
+        self.queue_draw()
+        return True
+
+    def _dbegin(self, g, x, y):
+        i = self._hit(x, y)
+        self.drag = {"i": i, "ox": self.ox, "oy": self.oy, "moved": False}
+        if i >= 0:
+            self.drag["nx"], self.drag["ny"] = self.nodes[i]["x"], self.nodes[i]["y"]
+
+    def _dupdate(self, g, dx, dy):
+        d = self.drag
+        if not d:
+            return
+        if abs(dx) + abs(dy) > 4:
+            d["moved"] = True
+        if not d["moved"]:
+            return
+        self.auto_fit = False
+        if d["i"] >= 0:
+            nd = self.nodes[d["i"]]
+            nd["pinned"] = True
+            nd["x"], nd["y"] = d["nx"] + dx / self.scale, d["ny"] + dy / self.scale
+            self.ticks = min(self.ticks, 250)
+            self._start()
+        else:
+            self.ox, self.oy = d["ox"] + dx, d["oy"] + dy
+        self.queue_draw()
+
+    def _dend(self, g, dx, dy):
+        d, self.drag = self.drag, None
+        if d and d["i"] >= 0 and not d["moved"]:
+            self.page.open_file(self.nodes[d["i"]]["id"])
+
+
+class WebPanel(Gtk.Box):
+    def __init__(self, page, big=False):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.page = page
         head = hbox(4)
-        head.append(lbl("Project map", ["bold"], hexpand=True))
-        head.append(btn("⟳", self.refresh, ["chip"], "Refresh"))
-        self.body = vbox()
+        head.append(lbl("Project web", ["bold"], hexpand=True))
+        if not big:
+            head.append(btn("⤢", page.open_map, ["chip"], "Open large in a tab"))
+        head.append(btn("Fit", lambda: self.web.fit(), ["chip"], "Fit to view"))
+        head.append(btn("⟳", self.refresh, ["chip"], "Rebuild"))
+        self.web = Web(page)
+        self.info = lbl("", ["dim", "small"], wrap=True)
+        frame = vbox(0, css=["webframe"], vexpand=True)
+        frame.append(self.web)
         self.append(head)
-        self.append(Gtk.ScrolledWindow(vexpand=True, child=self.body, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.append(frame)
+        self.append(self.info)
         self.refresh()
 
     def refresh(self):
-        clear(self.body)
-        s = self.page.session
-        files = [f for f in s.repo_files() if (self.page.root / f).suffix in CODE_EXT][:300]
-        if not files:
-            self.body.append(lbl("No code files yet.", ["dim"]))
-        for f in files:
-            names = s._outline(f)
-            rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN)
-            inner = vbox()
-            for line in names:
-                sym = symbol_name(line)
-                b = Gtk.Button()
-                b.add_css_class("rowbtn")
-                b.set_child(lbl(line.rstrip(), ["mono"], margin_start=22, ellipsize=Pango.EllipsizeMode.END))
-                b.connect("clicked", lambda *_, f=f, sym=sym: self.page.open_file(f, sym))
-                inner.append(b)
-            rev.set_child(inner)
-            head = hbox()
-            hb = Gtk.Button(hexpand=True)
-            hb.add_css_class("rowbtn")
-            hb.set_child(lbl(f"▸ {f}" if names else f"· {f}", ellipsize=Pango.EllipsizeMode.START))
-            hb.connect("clicked", lambda *_, r=rev, b=hb, f=f, n=bool(names): self._toggle(r, b, f, n))
-            head.append(hb)
-            self.body.append(head)
-            self.body.append(rev)
+        files, root = self.page.session.repo_files(), self.page.root
 
-    def _toggle(self, rev, button, f, has_syms):
-        if not has_syms:
-            self.page.open_file(f)
-            return
-        rev.set_reveal_child(not rev.get_reveal_child())
-        button.get_child().set_text(("▾ " if rev.get_reveal_child() else "▸ ") + f)
+        def work():
+            try:
+                g = build_graph(root, files)
+            except Exception as e:
+                ui(self.info.set_text, f"map failed: {e}")
+                return
+            ui(self._ready, g)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ready(self, g):
+        self.web.set_graph(g)
+        self.info.set_text(f"{len(g['nodes'])} files · {len(g['edges'])} links"
+                           + (" (first 200 shown)" if g["truncated"] else "")
+                           + " — click a file to open it, drag to move, scroll to zoom")
 
 
 class Sidebar(Gtk.Box):
@@ -203,7 +493,7 @@ class Sidebar(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.win = win
         self.add_css_class("sidebar")
-        self.set_size_request(290, -1)
+        self.set_size_request(200, -1)
         for m in ("top", "bottom", "start", "end"):
             getattr(self, f"set_margin_{m}")(10)
         self.append(btn("＋  New project", win.go_home, ["accent"]))
@@ -320,11 +610,17 @@ class CodeView(Gtk.Box):
 
     def reload(self):
         try:
-            text = self.path.read_text(errors="replace")
+            size = self.path.stat().st_size
+            with self.path.open("rb") as fh:
+                data = fh.read(400_000)
+            if b"\0" in data[:8192]:
+                text = "(binary file)"
+            else:
+                text = data.decode("utf-8", "replace")
+                if size > 400_000:
+                    text += f"\n\n… showing the first 400 KB of {size / 1048576:.1f} MB"
         except OSError:
             text = "(cannot read this file)"
-        if len(text) > 400_000:
-            text = text[:400_000] + "\n… (truncated)"
         self.buf.set_text(text, -1)
         self.text = text
         self.update_ctx()
@@ -401,7 +697,8 @@ class ProjectPage(Gtk.Box):
         self.busy, self.ask_mode, self.last_req = False, False, None
         self.sugg, self.sugg_idx, self.sugg_btns = [], 0, []
         self.code_views, self.tab_widgets = {}, {}
-        self.files_panel, self.map_panel = FilesPanel(self), MapPanel(self)
+        self.files_panel, self.map_panel = FilesPanel(self), WebPanel(self)
+        self.big_map = None
 
         self.tabbar = hbox(2, css=["tabbar"])
         self.content = Gtk.Stack(vexpand=True, hexpand=True)
@@ -430,7 +727,21 @@ class ProjectPage(Gtk.Box):
             (w.add_css_class if k == key else w.remove_css_class)("active")
         self.active = key
 
+    def open_map(self):
+        if "map" not in self.tab_widgets:
+            self.big_map = WebPanel(self, big=True)
+            self.big_map.set_margin_top(12)
+            self.big_map.set_margin_bottom(12)
+            self.big_map.set_margin_start(16)
+            self.big_map.set_margin_end(16)
+            self.content.add_named(self.big_map, "map")
+            self._add_tab("map", "Web", True)
+        self.show_tab("map")
+
     def close_tab(self, key):
+        if key == "map" and self.big_map:
+            self.content.remove(self.big_map)
+            self.big_map = None
         v = self.code_views.pop(key, None)
         if v:
             self.content.remove(v)
@@ -453,7 +764,13 @@ class ProjectPage(Gtk.Box):
             self.code_views[key].goto(symbol)
 
     def toggle_ctx(self, rel):
-        self.session.files.symmetric_difference_update({rel})
+        if rel in self.session.files:
+            self.session.drop(rel)
+        else:
+            ok, msg = self.session.add_file(rel)
+            if not ok:
+                self.add_note(msg, "err")
+                self.win.toast("Too big to add whole - see the chat", 3500)
         self.files_panel.refresh()
         for v in self.code_views.values():
             v.update_ctx()
@@ -462,6 +779,9 @@ class ProjectPage(Gtk.Box):
     def on_theme(self):
         for v in self.code_views.values():
             v.on_theme()
+        self.map_panel.web.queue_draw()
+        if self.big_map:
+            self.big_map.web.queue_draw()
 
     # ---------------------------------------------------------------- chat + composer
     def _build_chat(self):
@@ -582,49 +902,60 @@ class ProjectPage(Gtk.Box):
     def add_note(self, text, css="dim"):
         self.add(lbl(text, [css, "small"], wrap=True, selectable=True))
 
+    def code_card(self, lang, code):
+        n = code.count("\n") + 1
+        body = Gtk.ScrolledWindow(propagate_natural_height=True, vscrollbar_policy=Gtk.PolicyType.NEVER,
+                                  child=Gtk.Label(label=code, xalign=0, selectable=True, css_classes=["mono"],
+                                                  margin_top=6))
+        copy = btn("Copy", lambda: (self.get_clipboard().set_text(code), self.win.toast("Copied")), ["chip"])
+        return collapsible(f"{lang} · {n} line{'s' if n != 1 else ''}", body,
+                           expanded=not self.win.cfg["collapse_code"], extras=[copy])
+
     def render_reply(self, box, text):
-        """Plain paragraphs + monospace cards for ``` fences."""
+        """Paragraphs as text; ``` fences as collapsed code cards."""
         clear(box)
-        for i, part in enumerate(re.split(r"```[^\n]*\n?", text)):
-            part = part.strip("\n")
-            if not part:
-                continue
-            if i % 2 == 0:
-                box.append(text_body(part))
-            else:
-                cb = vbox(css=["codeblock"])
-                cb.append(Gtk.ScrolledWindow(propagate_natural_height=True, vscrollbar_policy=Gtk.PolicyType.NEVER,
-                                             child=Gtk.Label(label=part, xalign=0, selectable=True,
-                                                             css_classes=["mono"])))
-                box.append(cb)
+        pos = 0
+        for m in re.finditer(r"```([^\n]*)\n(.*?)(?:```|\Z)", text, re.S):
+            pre = text[pos:m.start()].strip()
+            if pre:
+                box.append(text_body(pre))
+            box.append(self.code_card(m.group(1).strip() or "code", m.group(2).rstrip("\n")))
+            pos = m.end()
+        rest = text[pos:].strip()
+        if rest:
+            box.append(text_body(rest))
 
     def add_diff(self, e):
-        card = vbox(4, css=["diffcard"])
-        head = hbox(8)
         if e["err"]:
-            head.append(lbl(f"✗ {e['path']} - {e['err']}", ["err"], hexpand=True, wrap=True))
-            card.append(head)
-        else:
-            head.append(lbl(("＋ " if e["created"] else "✎ ") + e["path"], ["bold"], hexpand=True))
-            head.append(btn("Open", lambda p=e["path"]: self.open_file(p), ["chip"]))
-            card.append(head)
-            tv = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.NONE)
-            tv.add_css_class("mono")
-            tv.add_css_class("plain")
-            buf = tv.get_buffer()
-            buf.create_tag("add", foreground="#3fb950")
-            buf.create_tag("del", foreground="#f0616d")
-            buf.create_tag("hunk", foreground="#58a6ff")
-            for line in e["diff"].splitlines(True):
-                start = buf.get_end_iter().get_offset()
-                buf.insert(buf.get_end_iter(), line)
-                tag = ("hunk" if line.startswith(("+++", "---", "@@")) else
-                       "add" if line.startswith("+") else "del" if line.startswith("-") else None)
-                if tag:
-                    buf.apply_tag_by_name(tag, buf.get_iter_at_offset(start), buf.get_end_iter())
-            card.append(Gtk.ScrolledWindow(child=tv, hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
-                                           vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True))
-        self.add(card)
+            card = vbox(4, css=["diffcard"])
+            card.append(lbl(f"✗ {e['path']} - {e['err']}", ["err"], wrap=True))
+            self.add(card)
+            return
+        tv = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.NONE)
+        tv.add_css_class("mono")
+        tv.add_css_class("plain")
+        buf = tv.get_buffer()
+        buf.create_tag("add", foreground="#3fb950")
+        buf.create_tag("del", foreground="#f0616d")
+        buf.create_tag("hunk", foreground="#58a6ff")
+        adds = dels = 0
+        for line in e["diff"].splitlines(True):
+            start = buf.get_end_iter().get_offset()
+            buf.insert(buf.get_end_iter(), line)
+            tag = None
+            if line.startswith(("+++", "---", "@@")):
+                tag = "hunk"
+            elif line.startswith("+"):
+                tag, adds = "add", adds + 1
+            elif line.startswith("-"):
+                tag, dels = "del", dels + 1
+            if tag:
+                buf.apply_tag_by_name(tag, buf.get_iter_at_offset(start), buf.get_end_iter())
+        body = Gtk.ScrolledWindow(child=tv, hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                                  vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
+        title = ("＋ " if e["created"] else "✎ ") + e["path"] + f"    +{adds} −{dels}"
+        self.add(collapsible(title, body, expanded=not self.win.cfg["collapse_code"], css="diffcard",
+                             extras=[btn("Open", lambda p=e["path"]: self.open_file(p), ["chip"])]))
 
     # ---------------------------------------------------------------- input + inline command menu
     def get_text(self):
@@ -739,7 +1070,7 @@ class ProjectPage(Gtk.Box):
         try:
             res = self.session.turn(text, ask, delta, lambda s: ui(self.add_note, s))
         except Exception as e:
-            ui(self._done, box, None, str(e), text, ask)
+            ui(self._done, box, None, e, text, ask)
             return
         ui(self._done, box, res, None, text, ask)
 
@@ -749,11 +1080,15 @@ class ProjectPage(Gtk.Box):
         self.stop_btn.set_visible(False)
         if err:
             clear(box)
-            box.append(lbl("Request failed", ["bold"]))
-            box.append(lbl(err, ["err", "small"], wrap=True, selectable=True, max_width_chars=100))
+            msg = str(err)
+            busy = getattr(err, "status", None) in (429, 503, 529)
+            box.append(lbl("The model is busy" if busy else "Request failed", ["bold"]))
+            box.append(lbl(msg, ["dim"], wrap=True, selectable=True, max_width_chars=100))
+            if getattr(err, "retryable", False):
+                box.append(lbl(f"Already retried automatically {self.win.cfg['retry_attempts']} times.", ["dim", "small"]))
             row = hbox(8)
             row.append(btn("↻ Retry", lambda: self.retry(text, ask, box), ["chip", "on"], "Send the same request again"))
-            if "API key" in err:
+            if "API key" in msg:
                 row.append(btn("Open Settings", self.win.show_settings, ["link"]))
             box.append(row)
         else:
@@ -765,6 +1100,8 @@ class ProjectPage(Gtk.Box):
                     self.code_views[key].reload()
         self.files_panel.refresh()
         self.map_panel.refresh()
+        if self.big_map:
+            self.big_map.refresh()
         self.update_toolbar()
         self.win.sidebar.refresh_projects()
         GLib.idle_add(self.scroll_end)
@@ -775,16 +1112,16 @@ class ProjectPage(Gtk.Box):
         arg, s, cfg, win = arg.strip(), self.session, self.win.cfg, self.win
         if cmd == "/add":
             for pat in arg.split():
-                hits = [f for f in s.repo_files() if f == pat or Path(f).match(pat)] or \
-                       ([pat] if s.safe(pat) else [])
-                s.files.update(hits)
-                self.add_note(("+ " + ", ".join(hits)) if hits else f"no match: {pat}")
+                hits = [f for f in s.repo_files() if f == pat or Path(f).match(pat)] or [pat]
+                for h in hits[:40]:
+                    ok, msg = s.add_file(h)
+                    self.add_note(msg, "dim" if ok else "err")
         elif cmd == "/drop":
             if arg:
                 for pat in arg.split():
-                    s.files = {f for f in s.files if not (f == pat or Path(f).match(pat))}
+                    s.drop(pat)
             else:
-                s.files.clear()
+                s.drop()
             self.add_note("dropped")
         elif cmd == "/ls":
             self.add_note("\n".join(sorted(s.files)) or "no files in context")
@@ -1035,8 +1372,20 @@ class Settings(Gtk.ScrolledWindow):
                              stepper(cfg["map_tokens"], 0, 8000, 250, setter("map_tokens"))))
         card.append(self.row("History turns", "Past exchanges re-sent with each prompt",
                              stepper(cfg["history_turns"], 0, 20, 1, setter("history_turns"))))
+        collapse = btn("On" if cfg["collapse_code"] else "Off", None, ["chip"])
+        set_on(collapse, cfg["collapse_code"])
+
+        def flip_collapse():
+            cfg["collapse_code"] = not cfg["collapse_code"]
+            cfg.save()
+            collapse.set_label("On" if cfg["collapse_code"] else "Off")
+            set_on(collapse, cfg["collapse_code"])
+        collapse.connect("clicked", lambda *_: flip_collapse())
+        card.append(self.row("Collapse code in chat", "Code blocks and diffs start folded so they take no space", collapse))
+        card.append(self.row("Biggest file to send whole (KB)", "Bigger files are refused - add a part with /add file:100-400",
+                             stepper(cfg["max_file_kb"], 50, 8000, 50, setter("max_file_kb"))))
         card.append(self.row("Auto-retry failed requests", "Extra attempts after a network error or a 429/5xx reply (0 = off)",
-                             stepper(cfg["retries"], 0, 5, 1, setter("retries"))))
+                             stepper(cfg["retry_attempts"], 0, 8, 1, setter("retry_attempts"))))
         card.append(self.row("Send whole repo below (tokens)", "0 = off. Handy for big-context models like Gemini",
                              stepper(cfg["full_repo_tokens"], 0, 500000, 5000, setter("full_repo_tokens"))))
         col.append(card)
@@ -1130,15 +1479,18 @@ class Window(Gtk.ApplicationWindow):
         self.set_titlebar(Gtk.WindowHandle(child=bar))
 
         self.sidebar = Sidebar(self)
-        self.side_rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_RIGHT, reveal_child=True,
-                                     child=self.sidebar)
         self.main = Gtk.Stack(hexpand=True, vexpand=True, transition_type=Gtk.StackTransitionType.CROSSFADE)
         self.home, self.settings = Home(self), Settings(self)
         self.main.add_named(self.home, "home")
         self.main.add_named(self.settings, "settings")
-        body = hbox()
-        body.append(self.side_rev)
-        body.append(self.main)
+        self._pos_timer = 0
+        body = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, wide_handle=True, resize_start_child=False,
+                         shrink_start_child=False, shrink_end_child=False)
+        body.set_start_child(self.sidebar)
+        body.set_end_child(self.main)
+        body.set_position(int(cfg["sidebar_width"]))
+        body.connect("notify::position", self._sidebar_moved)
+        self.paned = body
 
         self.toast_lbl = lbl("", ["toast"])
         self.toast_rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.CROSSFADE, halign=Gtk.Align.CENTER,
@@ -1197,7 +1549,24 @@ class Window(Gtk.ApplicationWindow):
         return False
 
     def toggle_sidebar(self):
-        self.side_rev.set_reveal_child(not self.side_rev.get_reveal_child())
+        self.sidebar.set_visible(not self.sidebar.get_visible())
+
+    def _sidebar_moved(self, paned, _):
+        if not self.sidebar.get_visible():
+            return
+        pos = paned.get_position()
+        if pos < 200 or pos > 640:
+            paned.set_position(max(200, min(640, pos)))
+            return
+        if self._pos_timer:
+            GLib.source_remove(self._pos_timer)
+        self._pos_timer = GLib.timeout_add(500, self._save_width, pos)
+
+    def _save_width(self, pos):
+        self._pos_timer = 0
+        self.cfg["sidebar_width"] = pos
+        self.cfg.save()
+        return False
 
     def toast(self, msg, ms=2200):
         self.toast_lbl.set_text(msg)

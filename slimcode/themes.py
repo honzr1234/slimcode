@@ -30,7 +30,11 @@ windowhandle, .titlebar { background-color: @side; padding: 0; margin: 0; border
 windowcontrols { margin: 0; padding: 0; }
 windowcontrols button { border-radius: 6px; min-width: 30px; }
 windowcontrols button.close:hover { background-color: @err; color: #ffffff; }
-.sidebar { background-color: @side; border-right: 1px solid @border; }
+.sidebar { background-color: @side; }
+paned > separator { min-width: 7px; background-color: transparent; background-image: none;
+                    box-shadow: inset 1px 0 @border; }
+paned > separator:hover { background-color: alpha(@accent, 0.25); }
+.webframe { background-color: @card; border: 1px solid @border; border-radius: 12px; overflow: hidden; }
 
 button { background: none; background-color: transparent; border: 1px solid transparent; box-shadow: none;
          text-shadow: none; outline: none; color: @fg; padding: 4px 10px; min-height: 0; min-width: 0;

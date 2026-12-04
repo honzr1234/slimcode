@@ -253,19 +253,16 @@ class SlimTUI(App):
         arg, s, cfg = arg.strip(), self.session, self.cfg
         if cmd == "/add":
             for pat in arg.split():
-                hits = [f for f in s.repo_files() if f == pat or Path(f).match(pat)] or \
-                       ([pat] if s.safe(pat) else [])
-                for f in hits:
-                    s.files.add(f)
-                    self.say(f"[green]+ {f}[/]")
-                if not hits:
-                    self.say(f"[red]no match: {pat}[/]")
+                hits = [f for f in s.repo_files() if f == pat or Path(f).match(pat)] or [pat]
+                for h in hits[:40]:
+                    ok, msg = s.add_file(h)
+                    self.say(Text(msg, style="green" if ok else "red"))
         elif cmd == "/drop":
             if arg:
                 for pat in arg.split():
-                    s.files = {f for f in s.files if not (f == pat or Path(f).match(pat))}
+                    s.drop(pat)
             else:
-                s.files.clear()
+                s.drop()
             self.say("[yellow]dropped[/]")
         elif cmd == "/ls":
             self.say("\n".join(sorted(s.files)) or "[dim]no files in context[/]")

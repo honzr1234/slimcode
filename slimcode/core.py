@@ -5,7 +5,9 @@ local file auto-selection, collapsed history. No tool-calling loops.
 """
 import ast
 import difflib
+import itertools
 import json
+import posixpath
 import os
 import re
 import subprocess
@@ -37,7 +39,10 @@ DEFAULTS = {
     "auto_files": True,      # pick files from the prompt locally + honour NEED requests
     "map_tokens": 1000,      # budget for the symbol map
     "history_turns": 6,
-    "retries": 2,            # extra attempts after a network error / 429 / 5xx (0 = off)
+    "retry_attempts": 4,     # extra attempts after a network error / 429 / 5xx (0 = off)
+    "max_file_kb": 400,      # biggest file /add will send whole (use file:10-200 for a part of bigger ones)
+    "collapse_code": True,   # GUI: code blocks and diffs in chat start collapsed
+    "sidebar_width": 300,
     "full_repo_tokens": 0,   # >0: send the whole repo if it is smaller than this many tokens
 }
 THINK_LEVELS = ["auto", "off", "low", "medium", "high"]
@@ -65,7 +70,7 @@ ASK_PROMPT = ("You are an expert engineer answering questions about the user's c
               "Be concise and precise. Do not output SEARCH/REPLACE blocks.")
 
 COMMANDS = [
-    ("/add", "<files>", "add files to the context (globs ok)"),
+    ("/add", "<files | file:10-200>", "add files (or a line range) to the context"),
     ("/drop", "[files]", "remove files from the context"),
     ("/ls", "", "list files in the context"),
     ("/model", "[provider/model]", "pick the model"),
@@ -232,8 +237,25 @@ def symbol_name(line: str):
     return m.group(1) if m else None
 
 
+def human(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def looks_binary(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return b"\0" in fh.read(8192)
+    except OSError:
+        return True
+
+
 def outline(path: Path):
     try:
+        if path.stat().st_size > 1_000_000:       # never parse huge files
+            return []
         src = path.read_text(errors="ignore")
     except Exception:
         return []
@@ -251,6 +273,110 @@ def outline(path: Path):
         except SyntaxError:
             pass
     return [m.group(0).strip()[:80] for m in _GENERIC.finditer(src)][:40]
+
+
+# ------------------------------------------------------------------ project web (dependency graph)
+GRAPH_EXT = CODE_EXT | {".html", ".css"}
+GRAPH_MAX = 200
+_JS_IMPORT = re.compile(r"""(?:from|import|require\()\s*\(?\s*['"](\.{1,2}(?:/[^'"]*)?)['"]""")
+_C_INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
+_HTML_REF = re.compile(r"""(?:src|href)=["']([^"':?#]+)["']""")
+
+
+def build_graph(root, files):
+    """Files as nodes, imports/includes/references as edges. -> {"nodes": [...], "edges": [(i, j)], "truncated": bool}"""
+    root = Path(root)
+    allf = [f for f in files if Path(f).suffix in GRAPH_EXT]
+    files = allf[:GRAPH_MAX]
+    idx = {f: i for i, f in enumerate(files)}
+    mods = {}
+    for f in files:
+        mods.setdefault(f.rsplit(".", 1)[0], f)
+        if Path(f).name == "__init__.py":
+            mods.setdefault(posixpath.dirname(f), f)
+
+    def py_find(cand):
+        for pre in ("", "src/"):
+            if pre + cand in mods:
+                return mods[pre + cand]
+        hits = [k for k in mods if k.endswith("/" + cand)]
+        return mods[min(hits, key=len)] if hits else None
+
+    def py_edges(f, src):
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            return set()
+        out, d = set(), posixpath.dirname(f)
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Import):
+                out.update(t for a in n.names if (t := py_find(a.name.replace(".", "/"))))
+            elif isinstance(n, ast.ImportFrom):
+                mod = (n.module or "").replace(".", "/")
+                if n.level:
+                    base = d
+                    for _ in range(n.level - 1):
+                        base = posixpath.dirname(base)
+                    cands = [posixpath.normpath(posixpath.join(base, mod)) if mod else base]
+                    cands += [posixpath.normpath(posixpath.join(base, mod, a.name)) for a in n.names]
+                    out.update(mods[x] for x in cands if x in mods)
+                else:
+                    if mod and (t := py_find(mod)):
+                        out.add(t)
+                    out.update(t for a in n.names if (t := py_find((mod + "/" if mod else "") + a.name)))
+        return out
+
+    def rel_find(f, spec, exts):
+        base = posixpath.normpath(posixpath.join(posixpath.dirname(f), spec))
+        return next((base + e for e in exts if base + e in idx), None)
+
+    stems = {}
+    for f in files:
+        s = Path(f).stem.lower()
+        if len(s) >= 4:
+            stems.setdefault(s, []).append(f)
+
+    edges = set()
+    for f in files:
+        p = root / f
+        try:
+            if p.stat().st_size > 300_000:
+                continue
+            src = p.read_text(errors="ignore")
+        except OSError:
+            continue
+        ext, targets = Path(f).suffix, set()
+        if ext == ".py":
+            targets = py_edges(f, src)
+        elif ext in (".js", ".ts", ".tsx", ".jsx"):
+            for m in _JS_IMPORT.finditer(src):
+                if t := rel_find(f, m.group(1), ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js")):
+                    targets.add(t)
+        elif ext in (".c", ".h", ".cpp", ".hpp"):
+            for m in _C_INCLUDE.finditer(src):
+                t = rel_find(f, m.group(1), ("",)) or next((x for x in files if posixpath.basename(x) == posixpath.basename(m.group(1))), None)
+                if t:
+                    targets.add(t)
+        elif ext == ".html":
+            for m in _HTML_REF.finditer(src):
+                if t := rel_find(f, m.group(1), ("",)):
+                    targets.add(t)
+        elif ext != ".css":      # languages without an import resolver: link files that mention each other
+            low = {w.lower() for w in re.findall(r"[A-Za-z_]\w{3,}", src)}
+            targets = {t for s, fs in stems.items() if s in low for t in fs}
+            targets = set(sorted(targets)[:8])
+        for t in targets:
+            if t != f and t in idx:
+                edges.add((min(idx[f], idx[t]), max(idx[f], idx[t])))
+    nodes = []
+    for f in files:
+        try:
+            size = (root / f).stat().st_size
+        except OSError:
+            size = 0
+        nodes.append({"id": f, "size": size, "syms": outline(root / f)[:8],
+                      "dir": f.split("/", 1)[0] if "/" in f else "."})
+    return {"nodes": nodes, "edges": sorted(edges)[:900], "truncated": len(allf) > len(files)}
 
 
 # ------------------------------------------------------------------ edits
@@ -286,6 +412,8 @@ def compute_edit(root: Path, rel: str, search: str, replace: str):
     p = (root / rel).resolve()
     if root not in p.parents:
         return None, None, "path outside project"
+    if p.exists() and p.stat().st_size > 5_000_000:
+        return None, None, "file too large to edit"
     old = p.read_text() if p.exists() else None
     if not search.strip():
         if old is None:
@@ -308,12 +436,35 @@ RETRY_CODES = {408, 409, 425, 429, 500, 502, 503, 504, 529}
 NET_ERRORS = (getattr(httpx, "TransportError", OSError), OSError)
 
 
+def clean_error(text: str) -> str:
+    """Provider error bodies are JSON (sometimes a list). Show just the human message."""
+    def dig(d):
+        if isinstance(d, list):
+            for x in d:
+                if m := dig(x):
+                    return m
+            return None
+        if isinstance(d, dict):
+            e = d.get("error", d)
+            if isinstance(e, str):
+                return e
+            if isinstance(e, dict):
+                return e.get("message") or e.get("detail") or e.get("status")
+            return d.get("message") or d.get("detail")
+        return None
+    try:
+        msg = dig(json.loads(text))
+    except Exception:
+        msg = None
+    return " ".join((msg or text or "").split())[:300]
+
+
 class RequestError(RuntimeError):
     """A failed model request. retryable=True for network problems, 429 and 5xx."""
 
-    def __init__(self, msg, retryable=False, retry_after=None):
+    def __init__(self, msg, retryable=False, retry_after=None, status=None):
         super().__init__(msg)
-        self.retryable, self.retry_after = retryable, retry_after
+        self.retryable, self.retry_after, self.status = retryable, retry_after, status
 
 
 class Session:
@@ -323,6 +474,7 @@ class Session:
         self.cfg = cfg
         self.root = Path(root).resolve()
         self.files: set = set()
+        self.ranges: dict = {}          # rel -> (first_line, last_line) for partial adds
         self.history: list = []
         self.undo_stack: list = []
         self.use_map = True
@@ -334,6 +486,53 @@ class Session:
     # -- files
     def repo_files(self):
         return repo_files(self.root)
+
+    def add_file(self, spec):
+        """Add a file (or 'file:10-200' line range) to the context. -> (ok, message). Never loads big files."""
+        rel, rng = spec, None
+        if m := re.match(r"^(.*):(\d+)-(\d+)$", spec):
+            rel, rng = m.group(1), (int(m.group(2)), int(m.group(3)))
+        p = self.safe(rel)
+        if not p:
+            return False, f"not found: {rel}"
+        if looks_binary(p):
+            return False, f"{rel} looks like a binary file - not added"
+        size = p.stat().st_size
+        if rng:
+            a, b = rng
+            if b < a or b - a >= 5000:
+                return False, "line range must be 1-5000 lines, e.g. file:100-400"
+            self.ranges[rel] = rng
+            self.files.add(rel)
+            return True, f"+ {rel} (lines {a}-{b})"
+        limit = self.cfg["max_file_kb"] * 1024
+        if size > limit:
+            return False, (f"{rel} is {human(size)} (~{size // 4:,} tokens) - too big to send whole. "
+                           f"Add a part instead: /add {rel}:1-400")
+        self.ranges.pop(rel, None)
+        self.files.add(rel)
+        return True, f"+ {rel} (~{size // 4:,} tokens)"
+
+    def drop(self, pat=None):
+        if pat is None:
+            self.files.clear()
+        else:
+            self.files = {f for f in self.files if not (f == pat or Path(f).match(pat))}
+        self.ranges = {k: v for k, v in self.ranges.items() if k in self.files}
+
+    def read_ctx(self, f):
+        """Read a context file with a hard memory cap (streams line ranges, truncates the rest)."""
+        p, limit = self.root / f, self.cfg["max_file_kb"] * 1024
+        try:
+            if f in self.ranges:
+                a, b = self.ranges[f]
+                with p.open("r", errors="replace") as fh:
+                    return "".join(itertools.islice(fh, a - 1, b))
+            with p.open("rb") as fh:
+                data = fh.read(limit + 1)
+            return data[:limit].decode("utf-8", "replace") + ("\n…[file truncated]" if len(data) > limit else "")
+        except OSError:
+            return ""
 
     def safe(self, rel):
         p = (self.root / rel).resolve()
@@ -363,7 +562,9 @@ class Session:
     def context_files(self):
         limit = self.cfg["full_repo_tokens"]
         if limit:
-            allf = [f for f in self.repo_files() if (self.root / f).suffix in CODE_EXT]
+            cap = self.cfg["max_file_kb"] * 1024
+            allf = [f for f in self.repo_files()
+                    if (self.root / f).suffix in CODE_EXT and (self.root / f).stat().st_size <= cap]
             if sum((self.root / f).stat().st_size for f in allf) // 4 <= limit:
                 return sorted(set(allf) | self.files)
         return sorted(self.files)
@@ -397,10 +598,8 @@ class Session:
             parts.append("<repo_map>\n" + m + "</repo_map>")
         body = []
         for f in self.context_files():
-            try:
-                body.append(f"{f}\n```\n{(self.root / f).read_text(errors='replace')}\n```")
-            except Exception:
-                pass
+            label = f" (lines {self.ranges[f][0]}-{self.ranges[f][1]})" if f in self.ranges else ""
+            body.append(f"{f}{label}\n```\n{self.read_ctx(f)}\n```")
         if body:
             parts.append("<files>\n" + "\n".join(body) + "\n</files>")
         return "\n\n".join(parts)
@@ -447,7 +646,8 @@ class Session:
                             wait = min(30, int(float(getattr(r, "headers", {}).get("retry-after", ""))))
                         except (ValueError, TypeError, AttributeError):
                             pass
-                        raise RequestError(f"HTTP {r.status_code}: {t[:300]}", r.status_code in RETRY_CODES, wait)
+                        raise RequestError(clean_error(t) or f"HTTP {r.status_code}", r.status_code in RETRY_CODES, wait,
+                                           r.status_code)
                     for line in r.iter_lines():
                         if not line.startswith("data:"):
                             continue
@@ -466,7 +666,7 @@ class Session:
 
     def _request_retry(self, text, ask, on_delta, note):
         """Auto-retry transient failures (network, 429, 5xx) with a short back-off."""
-        tries = max(0, int(self.cfg["retries"])) + 1
+        tries = max(0, int(self.cfg["retry_attempts"])) + 1
         for attempt in range(tries):
             try:
                 return self._request(text, ask, on_delta)
@@ -517,9 +717,17 @@ class Session:
                      if self.safe(f) and f not in self.files]
             if needs and not ask and not parse_blocks(buf) and not self.cancel:
                 if self.cfg["auto_files"]:
-                    self.files.update(needs)
-                    note("model asked for " + ", ".join(needs) + " - added, retrying")
-                    continue
+                    added = []
+                    for f in needs:
+                        ok, msg = self.add_file(f)
+                        if ok:
+                            added.append(f)
+                        else:
+                            note(msg)
+                    if added:
+                        note("model asked for " + ", ".join(added) + " - added, retrying")
+                        continue
+                    break
                 note("model wants: " + ", ".join(needs) + " (auto-select is off; add them)")
             break
         self.last = (tin, tout, tcached)
