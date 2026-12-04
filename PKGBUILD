@@ -1,11 +1,11 @@
-# Maintainer: YOUR NAME <you@example.com>
+# Maintainer: honzr1234 tawerard@gmail.com
 pkgname=slimcode-git
 _name=slimcode
 pkgver=0.2.0
 pkgrel=1
 pkgdesc="Token-frugal AI coding agent: desktop app (GTK4) and terminal UI"
 arch=('any')
-url="https://github.com/YOURUSER/slimcode"
+url="https://github.com/honzr1234/slimcode"
 license=('MIT')
 depends=('python' 'python-gobject' 'gtk4' 'python-httpx')
 optdepends=('gtksourceview5: syntax highlighting and line numbers in the code viewer'
