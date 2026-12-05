@@ -7,6 +7,9 @@ A token-frugal AI coding agent with its own desktop app (GTK4) and a terminal UI
 - **Creates projects itself.** Describe what you want on the home screen; the folder is created in your workspace (`~/Documents/SlimCode`).
 - **One window.** Sidebar (Projects / Files / Map), chat + code tabs, model and thinking level in the bottom bar, settings as a page.
 - **Themes:** Claude Dark, Claude, OpenCode, Mono Dark, Mono Light.
+- **Commands with your permission.** The AI can propose shell commands (`RUN: pytest`); each shows a card with Run / Skip. Nothing runs without a click. `sudo` is never run, risky ones are flagged, and "Always allow" lets simple commands like `pytest` run without asking. Output can be sent back to the AI with one click.
+- **Images.** Paste a screenshot with Ctrl+V, drop an image on the box, or `/image path`. Big images are shrunk to save tokens and are sent with that message only.
+- **Big files are safe.** `/add` never loads a huge file; add a slice with `/add file:100-400`. If a text file is wrongly called binary: `/add -f file`.
 - **Any OpenAI-compatible provider:** Gemini, OpenAI, OpenRouter, Ollama, Groq, LM Studio…
 
 ## Install

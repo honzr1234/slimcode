@@ -14,7 +14,8 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Footer, Input, Label, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
-from .core import COMMANDS, THINK_LEVELS, Config, Session, suggest
+from .core import (COMMANDS, IMG_MIME, THINK_LEVELS, Config, Session, format_output_message, is_trusted,
+                   load_image, risk_note, needs_root, run_command, suggest, trim_output)
 
 
 class PromptInput(Input):
@@ -153,6 +154,7 @@ class SlimTUI(App):
         self.session = Session(self.cfg, root)
         self.sugg = []
         self.last_req = None
+        self.images, self.pending_cmds, self.last_cmd = [], [], None
 
     def compose(self) -> ComposeResult:
         yield Static(f" Slim Code · {self.session.root.name}", id="title")
@@ -245,17 +247,20 @@ class SlimTUI(App):
             text = text[5:]
         self.say(Text("❯ " + text, style="bold #d97757"), "you")
         self.last_req = (text, ask)
+        imgs, self.images = self.images, []
         w = self.say(Text("thinking…", style="dim"))
-        self.run_turn(text, ask, w)
+        self.run_turn(text, ask, w, imgs)
 
     def command(self, text):
         cmd, _, arg = text.partition(" ")
         arg, s, cfg = arg.strip(), self.session, self.cfg
         if cmd == "/add":
-            for pat in arg.split():
+            toks = arg.split()
+            force = any(x in ("-f", "--force") for x in toks)
+            for pat in [x for x in toks if x not in ("-f", "--force")]:
                 hits = [f for f in s.repo_files() if f == pat or Path(f).match(pat)] or [pat]
                 for h in hits[:40]:
-                    ok, msg = s.add_file(h)
+                    ok, msg = s.add_file(h, force)
                     self.say(Text(msg, style="green" if ok else "red"))
         elif cmd == "/drop":
             if arg:
@@ -306,10 +311,40 @@ class SlimTUI(App):
         elif cmd == "/clear":
             s.history.clear()
             self.say("[yellow]history cleared[/]")
+        elif cmd == "/run":
+            if arg:
+                self.run_cmd(arg)
+            else:
+                self.say("usage: /run <command>")
+        elif cmd == "/image":
+            try:
+                self.images.append(load_image(arg))
+                self.say(f"[green]attached {arg}[/] - sent with your next message")
+            except ValueError as e:
+                self.say(f"[red]{e}[/]")
+        elif cmd == "/approve":
+            todo = list(self.pending_cmds) if arg in ("", "all") else \
+                   [self.pending_cmds[int(arg) - 1]] if arg.isdigit() and 0 < int(arg) <= len(self.pending_cmds) else []
+            for c in todo:
+                self.pending_cmds.remove(c)
+            if todo:
+                self.run_many(todo)
+            else:
+                self.say("[dim]nothing to approve[/]")
+        elif cmd == "/skip":
+            self.pending_cmds.clear()
+            self.say("[yellow]skipped[/]")
+        elif cmd == "/send":
+            if self.last_cmd:
+                text = format_output_message(*self.last_cmd)
+                self.say(Text("❯ (command output)", style="bold #d97757"), "you")
+                self.run_turn(text, False, self.say(Text("thinking…", style="dim")), [])
+            else:
+                self.say("[dim]no command output yet[/]")
         elif cmd == "/retry":
             if self.last_req:
                 w = self.say(Text("retrying…", style="dim"))
-                self.run_turn(*self.last_req, w)
+                self.run_turn(*self.last_req, w, [])
             else:
                 self.say("[dim]nothing to retry[/]")
         elif cmd == "/help":
@@ -354,9 +389,39 @@ class SlimTUI(App):
         except Exception as e:
             ui(self.say, f"[red]fetch failed: {e}[/]")
 
+    # ---- shell commands (always with your permission)
+    def propose(self, c):
+        risk = risk_note(c)
+        if needs_root(c):
+            self.say(Text(f"✋ needs root, run it yourself: {c}", style="yellow"))
+        elif not risk and is_trusted(self.cfg, c):
+            self.say(Text(f"▶ auto-allowed: {c}", style="dim"))
+            self.run_many([c])
+        else:
+            self.pending_cmds.append(c)
+            n = len(self.pending_cmds)
+            self.say(Text.assemble((f"▶ #{n} ", "bold #d97757"), (c, "bold"),
+                                   (("   ⚠ " + risk) if risk else "", "yellow"),
+                                   (f"   /approve {n}   /skip", "dim")))
+
+    @work(thread=True)
+    def run_many(self, cmds):
+        ui = self.call_from_thread
+        for c in cmds:
+            ui(self.say, Text(f"$ {c}", style="bold"))
+            res = run_command(c, self.session.root, self.cfg["cmd_timeout"])
+            self.last_cmd = (c, res)
+            status = "timed out" if res["timed_out"] else f"exit {res['code']}"
+            ui(self.say, Panel(Text(trim_output(res["output"]) or "(no output)"), title=status,
+                               border_style="green" if res["code"] == 0 else "red"))
+        ui(self.say, Text("/send gives the AI this output", style="dim"))
+
+    def run_cmd(self, c):
+        self.run_many([c])
+
     # ---- the request
     @work(thread=True, exclusive=True)
-    def run_turn(self, text, ask, widget):
+    def run_turn(self, text, ask, widget, images=None):
         ui, last = self.call_from_thread, [0.0]
 
         def delta(b):
@@ -366,7 +431,7 @@ class SlimTUI(App):
                 ui(self.query_one("#chat").scroll_end, animate=False)
 
         try:
-            res = self.session.turn(text, ask, delta, lambda s: ui(self.say, Text(s, style="dim")))
+            res = self.session.turn(text, ask, delta, lambda s: ui(self.say, Text(s, style="dim")), images=images)
         except Exception as e:
             ui(widget.update, Text(f"error: {e}   (type /retry to send it again)", style="red"))
             return
@@ -377,6 +442,8 @@ class SlimTUI(App):
             else:
                 ui(self.say, Panel(Syntax(e["diff"], "diff", theme="ansi_dark"),
                                    title=f"✎ {e['path']}", border_style="green"))
+        for c in res.get("commands", []):
+            ui(self.propose, c)
         ui(self.refresh_status)
 
 

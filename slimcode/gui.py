@@ -3,6 +3,7 @@
 Left sidebar: Projects / Files / Map. Main area: Chat tab + code tabs per project.
 Bottom of the chat: model chip, thinking level, toggles. Settings is a page, not a popup.
 """
+import base64
 import math
 import re
 import sys
@@ -23,8 +24,9 @@ try:
 except Exception:
     HAS_SOURCE = False
 
-from .core import (COMMANDS, IGNORE, THINK_LEVELS, Config, Session,  # noqa: E402
-                   build_graph, list_projects, new_project, suggest)
+from .core import (COMMANDS, IGNORE, IMG_MIME, THINK_LEVELS, Config, Session,  # noqa: E402
+                   build_graph, format_output_message, is_trusted, list_projects, needs_root,
+                   new_project, risk_note, run_command, suggest, trust_prefix)
 from .themes import ORDER, THEMES, build_css  # noqa: E402
 
 APP_ID = "dev.slimcode.App"
@@ -685,6 +687,146 @@ class ModelPanel(Gtk.Box):
             self.win.set_model(v)
 
 
+def prep_image(data, mime="image/png"):
+    """Shrink big screenshots (max 1600px, JPEG when large) so images cost fewer tokens. -> (mime, bytes)"""
+    try:
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf
+        loader = GdkPixbuf.PixbufLoader()
+        loader.write(data)
+        loader.close()
+        pb = loader.get_pixbuf()
+        w, h = pb.get_width(), pb.get_height()
+        big = max(w, h) > 1600
+        if big:
+            s = 1600 / max(w, h)
+            pb = pb.scale_simple(int(w * s), int(h * s), GdkPixbuf.InterpType.BILINEAR)
+        if big or len(data) > 400_000:
+            ok, out = pb.save_to_bufferv("jpeg", ["quality"], ["85"])
+            if ok:
+                return "image/jpeg", bytes(out)
+    except Exception:
+        pass
+    return mime, data
+
+
+class CommandCard(Gtk.Box):
+    """A shell command the AI (or you) wants to run. Nothing runs without your say-so."""
+
+    def __init__(self, page, cmd, approved=False):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.add_css_class("diffcard")
+        self.page, self.cmd, self.cancel_flag, self.output, self.res = page, cmd, False, "", None
+        self.risk = risk_note(cmd)
+        self.title = lbl("", ["bold"])
+        self.append(self.title)
+        self.append(lbl(cmd, ["mono"], wrap=True, selectable=True, max_width_chars=100,
+                        wrap_mode=Pango.WrapMode.WORD_CHAR))
+        self.out = Gtk.Label(xalign=0, selectable=True, wrap=True, wrap_mode=Pango.WrapMode.CHAR,
+                             css_classes=["mono"])
+        self.scroller = Gtk.ScrolledWindow(max_content_height=240, propagate_natural_height=True, child=self.out,
+                                           hscrollbar_policy=Gtk.PolicyType.NEVER, visible=False)
+        self.append(self.scroller)
+        self.actions = hbox(6)
+        self.append(self.actions)
+        if approved or is_trusted(page.win.cfg, cmd):
+            self.start()
+        else:
+            self.pending()
+
+    def _actions(self, *buttons):
+        clear(self.actions)
+        for b in buttons:
+            self.actions.append(b)
+
+    def pending(self):
+        if needs_root(self.cmd):
+            self.title.set_text("This needs root - slimcode can't type your password. Run it in a terminal.")
+            self.title.add_css_class("err")
+            self._actions(btn("Copy command", lambda: (self.get_clipboard().set_text(self.cmd),
+                                                       self.page.win.toast("Copied")), ["chip"]),
+                          btn("Dismiss", self._dismiss, ["chip"]))
+            return
+        self.title.set_text("Run this command?" + (f"   ⚠ {self.risk}" if self.risk else ""))
+        acts = [btn("▶ Run", self.start, ["chip", "on"])]
+        if not self.risk:
+            pre = trust_prefix(self.cmd)
+            acts.append(btn(f'Always allow "{pre}"', lambda: self._trust(pre), ["chip"],
+                            "Run this kind of command without asking (simple commands only)"))
+        acts.append(btn("Skip", self._dismiss, ["chip"]))
+        self._actions(*acts)
+
+    def _trust(self, pre):
+        cfg = self.page.win.cfg
+        if pre not in cfg["trusted_cmds"]:
+            cfg["trusted_cmds"].append(pre)
+            cfg.save()
+        self.page.win.toast(f'"{pre}" will run without asking (Settings → Running commands)')
+        self.start()
+
+    def _dismiss(self):
+        self.title.set_text("Skipped")
+        self.title.add_css_class("dim")
+        clear(self.actions)
+
+    def start(self):
+        self.cancel_flag = False
+        self.title.remove_css_class("err")
+        self.title.set_text("Running…")
+        self.scroller.set_visible(True)
+        self.out.set_text("")
+        self._actions(btn("■ Stop", lambda: setattr(self, "cancel_flag", True), ["chip"]))
+        threading.Thread(target=self._work, daemon=True).start()
+
+    def _work(self):
+        last = [0.0]
+
+        def on_out(text):
+            if time.time() - last[0] > 0.12:
+                last[0] = time.time()
+                ui(self._show, text)
+        res = run_command(self.cmd, self.page.root, self.page.win.cfg["cmd_timeout"], on_out,
+                          lambda: self.cancel_flag)
+        ui(self._finished, res)
+
+    def _show(self, text):
+        self.out.set_text(text[-6000:])
+        a = self.scroller.get_vadjustment()
+        GLib.idle_add(lambda: (a.set_value(a.get_upper() - a.get_page_size()), self.page.scroll_end(), False)[2])
+
+    def _finished(self, res):
+        self.res, self.output = res, res["output"]
+        if self.output.strip():
+            self._show(self.output)
+        else:
+            self.out.set_text("(no output)")
+        if res["cancelled"]:
+            t, bad = "■ Stopped", False
+        elif res["timed_out"]:
+            t, bad = f"⏱ Timed out after {self.page.win.cfg['cmd_timeout']}s", True
+        elif res["code"] == 0:
+            t, bad = f"✓ Done in {res['seconds']:.1f}s", False
+        else:
+            t, bad = f"✗ Failed (exit {res['code']})", True
+        self.title.set_text(t)
+        if bad:
+            self.title.add_css_class("err")
+        self._actions(btn("Send output to AI ↑", self._send, ["chip", "on"], "Give the AI this output (trimmed)"),
+                      btn("Copy output", lambda: (self.get_clipboard().set_text(self.output),
+                                                  self.page.win.toast("Copied")), ["chip"]),
+                      btn("Run again", self.start, ["chip"]))
+        p = self.page
+        p.files_panel.refresh()
+        p.map_panel.refresh()
+        p.update_toolbar()
+
+    def _send(self):
+        if self.page.busy:
+            self.page.win.toast("Wait for the current reply to finish")
+            return
+        self.page.submit(format_output_message(self.cmd, self.res), False)
+
+
 # ====================================================================== project page
 THINK_LABELS = {"auto": "Auto", "off": "Off", "low": "Low", "medium": "Med", "high": "High"}
 
@@ -695,6 +837,7 @@ class ProjectPage(Gtk.Box):
         self.win, self.root = win, Path(root).resolve()
         self.session = Session(win.cfg, self.root)
         self.busy, self.ask_mode, self.last_req = False, False, None
+        self.attachments = []
         self.sugg, self.sugg_idx, self.sugg_btns = [], 0, []
         self.code_views, self.tab_widgets = {}, {}
         self.files_panel, self.map_panel = FilesPanel(self), WebPanel(self)
@@ -801,6 +944,11 @@ class ProjectPage(Gtk.Box):
         self.model_rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP, child=self.model_panel)
 
         card = vbox(2, css=["composer"])
+        self.att_box = hbox(8, margin_start=12, margin_top=10, visible=False)
+        card.append(self.att_box)
+        dt = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        dt.connect("drop", self._drop)
+        card.add_controller(dt)
         self.entry = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=10, bottom_margin=4,
                                   left_margin=12, right_margin=12)
         kc = Gtk.EventControllerKey()
@@ -886,8 +1034,16 @@ class ProjectPage(Gtk.Box):
         self.chat.append(w)
         GLib.idle_add(self.scroll_end)
 
-    def add_user(self, text):
-        card = hbox(css=["msg-user"], halign=Gtk.Align.START)
+    def add_user(self, text, images=()):
+        card = vbox(6, css=["msg-user"], halign=Gtk.Align.START)
+        shown = [im for im in images if im.get("tex")]
+        if shown:
+            row = hbox(6)
+            for im in shown:
+                pic = Gtk.Image.new_from_paintable(im["tex"])
+                pic.set_pixel_size(120)
+                row.append(pic)
+            card.append(row)
         card.append(text_body(text))
         self.add(card)
 
@@ -998,6 +1154,8 @@ class ProjectPage(Gtk.Box):
 
     def on_key(self, ctl, keyval, keycode, state):
         shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        if state & Gdk.ModifierType.CONTROL_MASK and keyval in (Gdk.KEY_v, Gdk.KEY_V) and self._paste_image():
+            return True
         menu = self.sug_rev.get_reveal_child() and bool(self.sugg)
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             if shift:
@@ -1025,7 +1183,7 @@ class ProjectPage(Gtk.Box):
     # ---------------------------------------------------------------- sending
     def send(self):
         text = self.get_text().strip()
-        if not text or self.busy:
+        if self.busy or (not text and not self.attachments):
             return
         self.entry.get_buffer().set_text("", -1)
         self.sug_rev.set_reveal_child(False)
@@ -1033,23 +1191,27 @@ class ProjectPage(Gtk.Box):
             self.command(text)
             return
         ask = self.ask_mode or text.startswith("/ask ")
-        self.submit(text[5:] if text.startswith("/ask ") else text, ask)
+        text = text[5:] if text.startswith("/ask ") else text
+        imgs, self.attachments = self.attachments, []
+        self._render_attachments()
+        self.submit(text or "Look at the attached image.", ask, imgs)
 
-    def submit(self, text, ask=False):
+    def submit(self, text, ask=False, images=None):
         if self.busy:
             return
-        self.last_req = (text, ask)
-        self.add_user(text)
+        images = images or []
+        self.last_req = (text, ask, images)
+        self.add_user(text, images)
         box, live = self.add_bot()
-        self._start(text, ask, box, live)
+        self._start(text, ask, box, live, images)
 
-    def _start(self, text, ask, box, live):
+    def _start(self, text, ask, box, live, images):
         self.busy = True
         self.send_btn.set_visible(False)
         self.stop_btn.set_visible(True)
-        threading.Thread(target=self._worker, args=(text, ask, box, live), daemon=True).start()
+        threading.Thread(target=self._worker, args=(text, ask, box, live, images), daemon=True).start()
 
-    def retry(self, text, ask, box):
+    def retry(self, text, ask, box, images=None):
         """Manual retry: reuse the failed reply slot, no duplicate user bubble."""
         if self.busy:
             return
@@ -1057,9 +1219,9 @@ class ProjectPage(Gtk.Box):
         live = text_body("thinking…")
         live.add_css_class("dim")
         box.append(live)
-        self._start(text, ask, box, live)
+        self._start(text, ask, box, live, images or [])
 
-    def _worker(self, text, ask, box, live):
+    def _worker(self, text, ask, box, live, images):
         last = [0.0]
 
         def delta(b):
@@ -1068,13 +1230,13 @@ class ProjectPage(Gtk.Box):
                 ui(lambda: (live.set_text(b), live.remove_css_class("dim"), self.scroll_end()))
 
         try:
-            res = self.session.turn(text, ask, delta, lambda s: ui(self.add_note, s))
+            res = self.session.turn(text, ask, delta, lambda s: ui(self.add_note, s), images=images)
         except Exception as e:
-            ui(self._done, box, None, e, text, ask)
+            ui(self._done, box, None, e, text, ask, images)
             return
-        ui(self._done, box, res, None, text, ask)
+        ui(self._done, box, res, None, text, ask, images)
 
-    def _done(self, box, res, err, text="", ask=False):
+    def _done(self, box, res, err, text="", ask=False, images=None):
         self.busy = False
         self.send_btn.set_visible(True)
         self.stop_btn.set_visible(False)
@@ -1087,7 +1249,8 @@ class ProjectPage(Gtk.Box):
             if getattr(err, "retryable", False):
                 box.append(lbl(f"Already retried automatically {self.win.cfg['retry_attempts']} times.", ["dim", "small"]))
             row = hbox(8)
-            row.append(btn("↻ Retry", lambda: self.retry(text, ask, box), ["chip", "on"], "Send the same request again"))
+            row.append(btn("↻ Retry", lambda: self.retry(text, ask, box, images), ["chip", "on"],
+                           "Send the same request again"))
             if "API key" in msg:
                 row.append(btn("Open Settings", self.win.show_settings, ["link"]))
             box.append(row)
@@ -1098,6 +1261,8 @@ class ProjectPage(Gtk.Box):
                 key = "f:" + e["path"]
                 if key in self.code_views:
                     self.code_views[key].reload()
+            for c in res.get("commands", []):
+                self.add(CommandCard(self, c))
         self.files_panel.refresh()
         self.map_panel.refresh()
         if self.big_map:
@@ -1106,15 +1271,90 @@ class ProjectPage(Gtk.Box):
         self.win.sidebar.refresh_projects()
         GLib.idle_add(self.scroll_end)
 
+    # ---------------------------------------------------------------- image attachments (paste, drop, /image)
+    def add_attachment(self, data, mime):
+        if len(self.attachments) >= 4:
+            self.win.toast("Up to 4 images per message")
+            return
+        try:
+            tex = Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
+        except Exception:
+            tex = None
+        self.attachments.append({"mime": mime, "data": base64.b64encode(data).decode(), "tex": tex})
+        self._render_attachments()
+
+    def _render_attachments(self):
+        clear(self.att_box)
+        self.att_box.set_visible(bool(self.attachments))
+        for i, im in enumerate(self.attachments):
+            item = hbox(2)
+            if im["tex"]:
+                pic = Gtk.Image.new_from_paintable(im["tex"])
+                pic.set_pixel_size(56)
+                item.append(pic)
+            else:
+                item.append(lbl("image"))
+            item.append(btn("×", lambda i=i: self._remove_attachment(i), ["chip"], "Remove"))
+            self.att_box.append(item)
+
+    def _remove_attachment(self, i):
+        del self.attachments[i]
+        self._render_attachments()
+
+    def _paste_image(self):
+        """Ctrl+V: attach an image from the clipboard. Returns False so normal text paste still works."""
+        cb = self.get_clipboard()
+        fm = cb.get_formats()
+        has_img = fm.contain_gtype(Gdk.Texture) or fm.contain_mime_type("image/png")
+        has_txt = fm.contain_mime_type("text/plain") or fm.contain_mime_type("text/plain;charset=utf-8")
+        if not has_img or has_txt:
+            return False
+        cb.read_texture_async(None, self._got_texture)
+        return True
+
+    def _got_texture(self, cb, res):
+        try:
+            tex = cb.read_texture_finish(res)
+            png = tex.save_to_png_bytes().get_data()
+        except Exception:
+            self.win.toast("Couldn't read the pasted image")
+            return
+        mime, data = prep_image(png)
+        self.add_attachment(data, mime)
+
+    def _drop(self, target, value, x, y):
+        got = False
+        for f in value.get_files():
+            p = f.get_path()
+            if p and Path(p).suffix.lower() in IMG_MIME:
+                self._attach_path(p)
+                got = True
+        return got
+
+    def _attach_path(self, path):
+        try:
+            p = Path(path).expanduser()
+            if p.suffix.lower() not in IMG_MIME:
+                raise ValueError("not an image (png, jpg, webp or gif)")
+            if p.stat().st_size > 8_000_000:
+                raise ValueError("image is bigger than 8 MB")
+            mime, data = prep_image(p.read_bytes(), IMG_MIME[p.suffix.lower()])
+        except (OSError, ValueError) as e:
+            self.add_note(f"can't attach: {e}", "err")
+            return
+        self.add_attachment(data, mime)
+
     # ---------------------------------------------------------------- slash commands
     def command(self, text):
         cmd, _, arg = text.partition(" ")
         arg, s, cfg, win = arg.strip(), self.session, self.win.cfg, self.win
         if cmd == "/add":
-            for pat in arg.split():
+            toks = arg.split()
+            force = any(t in ("-f", "--force") for t in toks)
+            for pat in [t for t in toks if t not in ("-f", "--force")]:
                 hits = [f for f in s.repo_files() if f == pat or Path(f).match(pat)] or [pat]
                 for h in hits[:40]:
-                    ok, msg = s.add_file(h)
+                    ok, msg = s.add_file(h, force)
                     self.add_note(msg, "dim" if ok else "err")
         elif cmd == "/drop":
             if arg:
@@ -1165,6 +1405,18 @@ class ProjectPage(Gtk.Box):
         elif cmd == "/clear":
             s.history.clear()
             self.add_note("history cleared")
+        elif cmd == "/run":
+            if arg:
+                self.add(CommandCard(self, arg, approved=True))
+            else:
+                self.add_note("usage: /run <command>")
+        elif cmd == "/image":
+            if arg:
+                self._attach_path(arg)
+            else:
+                self.add_note("usage: /image <path>   (or paste with Ctrl+V, or drop an image on the box)")
+        elif cmd in ("/approve", "/skip", "/send"):
+            self.add_note("In the desktop app, use the buttons on the command card.")
         elif cmd == "/retry":
             if self.last_req:
                 self.submit(*self.last_req)
@@ -1388,6 +1640,23 @@ class Settings(Gtk.ScrolledWindow):
                              stepper(cfg["retry_attempts"], 0, 8, 1, setter("retry_attempts"))))
         card.append(self.row("Send whole repo below (tokens)", "0 = off. Handy for big-context models like Gemini",
                              stepper(cfg["full_repo_tokens"], 0, 500000, 5000, setter("full_repo_tokens"))))
+        col.append(card)
+
+        # --- commands
+        card = vbox(12, css=["card"])
+        card.append(lbl("Running commands", ["h2"]))
+        card.append(lbl("The AI can propose shell commands. Each one asks first (Run / Skip) and never runs sudo. "
+                        "'Always allow' on a card adds a simple command here so it runs without asking.",
+                        ["dim"], wrap=True))
+        card.append(self.row("Command timeout (seconds)", "Long-running commands are stopped after this",
+                             stepper(cfg["cmd_timeout"], 5, 1800, 15, setter("cmd_timeout"))))
+        for pre in list(cfg["trusted_cmds"]):
+            r = hbox(8)
+            r.append(lbl(pre, ["mono"], hexpand=True))
+            r.append(btn("Remove", lambda p=pre: (cfg["trusted_cmds"].remove(p), cfg.save(), self.rebuild()), ["chip"]))
+            card.append(r)
+        if not cfg["trusted_cmds"]:
+            card.append(lbl("No always-allowed commands.", ["dim", "small"]))
         col.append(card)
 
         # --- providers

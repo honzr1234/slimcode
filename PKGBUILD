@@ -1,4 +1,4 @@
-# Maintainer: YOUR NAME <you@example.com>
+# Maintainer: honzr1234 <tawerard@gmail.com>
 pkgname=slimcode-git
 _name=slimcode
 pkgver=0.2.0

@@ -9,6 +9,7 @@ description = "Token-frugal AI coding agent with a desktop app and a terminal UI
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
+authors = [{ name = "honzr1234", email = "tawerard@gmail.com" }]
 dependencies = ["httpx"]
 
 [project.optional-dependencies]

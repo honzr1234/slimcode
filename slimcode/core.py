@@ -4,13 +4,16 @@ One request per prompt, SEARCH/REPLACE edits applied locally, tiny symbol map,
 local file auto-selection, collapsed history. No tool-calling loops.
 """
 import ast
+import base64
 import difflib
 import itertools
 import json
 import posixpath
 import os
 import re
+import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -43,6 +46,8 @@ DEFAULTS = {
     "max_file_kb": 400,      # biggest file /add will send whole (use file:10-200 for a part of bigger ones)
     "collapse_code": True,   # GUI: code blocks and diffs in chat start collapsed
     "sidebar_width": 300,
+    "trusted_cmds": [],      # command prefixes that run without asking (simple commands only)
+    "cmd_timeout": 120,      # seconds before a running command is stopped
     "full_repo_tokens": 0,   # >0: send the whole repo if it is smaller than this many tokens
 }
 THINK_LEVELS = ["auto", "off", "low", "medium", "high"]
@@ -65,12 +70,16 @@ replacement lines
 
 New file: leave SEARCH empty. Only edit files shown in <files>.
 If you need a file you cannot see, reply with just: NEED: path/to/file
-(one per line, nothing else)."""
+(one per line, nothing else).
+
+If a shell command must be run (install, test, build), add a line: RUN: <one-line command>
+The user approves each command and you will not see its output unless they send it back.
+Never use sudo. Prefer few, safe, non-interactive commands."""
 ASK_PROMPT = ("You are an expert engineer answering questions about the user's code. "
               "Be concise and precise. Do not output SEARCH/REPLACE blocks.")
 
 COMMANDS = [
-    ("/add", "<files | file:10-200>", "add files (or a line range) to the context"),
+    ("/add", "[-f] <files | file:10-200>", "add files or a line range (-f forces text)"),
     ("/drop", "[files]", "remove files from the context"),
     ("/ls", "", "list files in the context"),
     ("/model", "[provider/model]", "pick the model"),
@@ -82,6 +91,11 @@ COMMANDS = [
     ("/auto", "", "toggle automatic file selection"),
     ("/map", "", "toggle the repo map"),
     ("/ask", "<question>", "ask without editing files"),
+    ("/run", "<command>", "run a shell command in the project"),
+    ("/image", "<path>", "attach an image to your next message"),
+    ("/approve", "[n|all]", "(terminal) run proposed commands"),
+    ("/skip", "", "(terminal) dismiss proposed commands"),
+    ("/send", "", "(terminal) send the last command output to the AI"),
     ("/undo", "", "revert the last edits"),
     ("/retry", "", "resend the last request"),
     ("/clear", "", "forget chat history"),
@@ -244,12 +258,34 @@ def human(n: int) -> str:
         n /= 1024
 
 
-def looks_binary(path: Path) -> bool:
+_TEXT_BYTES = bytes([7, 8, 9, 10, 12, 13, 27]) + bytes(range(32, 256))
+_MAGIC = (b"\x89PNG", b"%PDF", b"PK\x03\x04", b"\x7fELF", b"\x1f\x8b", b"GIF8", b"\xff\xd8\xff", b"SQLite format")
+
+
+def binary_reason_bytes(chunk: bytes):
+    """None if the bytes look like text, else a short reason. Tolerates UTF-8/16 BOMs, cp1250, a few stray NULs."""
+    if not chunk or chunk.startswith((b"\xff\xfe", b"\xfe\xff", b"\xef\xbb\xbf")):
+        return None
+    if chunk.startswith(_MAGIC):
+        return "known binary format"
+    bad = len(chunk.translate(None, _TEXT_BYTES))
+    if bad / len(chunk) > 0.10:
+        return f"{bad * 100 // len(chunk)}% control bytes"
+    return None
+
+
+def binary_reason(path: Path):
     try:
         with path.open("rb") as fh:
-            return b"\0" in fh.read(8192)
+            return binary_reason_bytes(fh.read(8192))
     except OSError:
-        return True
+        return "unreadable"
+
+
+def decode_text(data: bytes) -> str:
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", "replace")
+    return data.decode("utf-8", "replace").replace("\x00", "")
 
 
 def outline(path: Path):
@@ -402,9 +438,10 @@ def parse_blocks(text: str):
 def strip_blocks(text: str) -> str:
     had_edits = "<<<<<<< SEARCH" in text
     text = re.sub(r"<<<<<<< SEARCH\n.*?>>>>>>> REPLACE\n?", "(edit)\n", text, flags=re.S)
-    text = re.sub(r"^NEED:.*$", "", text, flags=re.M)
+    text = re.sub(r"^(NEED|RUN):.*$", "", text, flags=re.M)
     if had_edits:   # the fences around edit blocks are noise; real code fences in answers stay
         text = re.sub(r"^```\w*\s*$", "", text, flags=re.M)
+    text = re.sub(r"```\w*\n\s*```", "", text)          # fences left empty after removing RUN lines
     return text.strip()
 
 
@@ -429,6 +466,128 @@ def compute_edit(root: Path, rel: str, search: str, replace: str):
         if [x.strip() for x in ol[k:k + n]] == sl:
             return old, "\n".join(ol[:k] + replace.split("\n") + ol[k + n:]), None
     return old, None, "SEARCH text not found"
+
+
+# ------------------------------------------------------------------ images
+IMG_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
+
+
+def load_image(path, max_bytes=8_000_000):
+    """Read an image file -> {"mime", "data" (base64)} for a vision-capable model."""
+    p = Path(path).expanduser()
+    mime = IMG_MIME.get(p.suffix.lower())
+    if not mime:
+        raise ValueError("not an image (png, jpg, webp or gif)")
+    if not p.is_file():
+        raise ValueError(f"not found: {path}")
+    if p.stat().st_size > max_bytes:
+        raise ValueError(f"image is {human(p.stat().st_size)} - the limit is 8 MB")
+    return {"mime": mime, "data": base64.b64encode(p.read_bytes()).decode()}
+
+
+# ------------------------------------------------------------------ shell commands (always with the user's permission)
+INTERPRETERS = {"python", "python3", "node", "bash", "sh", "zsh", "ruby", "perl", "php", "deno", "bun", "env", "xargs", "eval", "exec"}
+TWO_WORD = {"git", "npm", "pnpm", "yarn", "cargo", "go", "docker", "pip", "pip3", "make", "systemctl", "flatpak"}
+_ROOT = re.compile(r"(^|[;&|(]\s*)(sudo|doas|su)\b")
+_RISKY = [
+    (r"\b(rm|rmdir|unlink|shred)\b", "deletes files"),
+    (r"\b(mkfs|wipefs|fdisk|parted)\b|\bdd\s+if=", "can destroy disks"),
+    (r"(curl|wget)[^|;]*\|\s*(sudo\s+)?(ba|z|da)?sh\b", "pipes a download into a shell"),
+    (r"\bch(mod|own)\s+-R", "changes permissions recursively"),
+    (r">\s*/dev/(sd|nvme|mmcblk)", "writes to a disk device"),
+    (r"\bgit\s+(push|reset\s+--hard|clean\s+-\w*f|checkout\s+--\s)", "can overwrite or discard work"),
+    (r":\(\)\s*\{", "fork bomb"),
+    (r"\b(shutdown|reboot|poweroff|halt)\b", "shuts the machine down"),
+]
+
+
+def needs_root(cmd: str) -> bool:
+    return bool(_ROOT.search(cmd))
+
+
+def risk_note(cmd: str):
+    for pat, why in _RISKY:
+        if re.search(pat, cmd):
+            return why
+    return None
+
+
+def trust_prefix(cmd: str) -> str:
+    w = cmd.split()
+    if not w:
+        return cmd
+    if w[0] in INTERPRETERS:
+        return cmd                       # interpreters can run anything: trust only this exact command
+    return " ".join(w[:2]) if w[0] in TWO_WORD and len(w) > 1 else w[0]
+
+
+def is_trusted(cfg, cmd: str) -> bool:
+    """Runs without asking only if it matches a trusted prefix AND has no shell tricks (; | & > $ ` ( ) newline)."""
+    if risk_note(cmd) or needs_root(cmd) or re.search(r"[;&|<>`$()\\\n]", cmd):
+        return False
+    return any(cmd == p or cmd.startswith(p + " ") for p in cfg["trusted_cmds"])
+
+
+def parse_commands(text: str):
+    return [m.group(1).strip() for m in re.finditer(r"^RUN:\s*(.+?)\s*$", text, re.M)][:5]
+
+
+def run_command(cmd, cwd, timeout=120, on_output=None, cancel=lambda: False, keep=200_000):
+    """Run one shell command in cwd. No stdin, output ring-buffered (memory-safe), killable, with a timeout."""
+    env = dict(os.environ, TERM="dumb", PAGER="cat", GIT_PAGER="cat", NO_COLOR="1")
+    t0 = time.time()
+    try:
+        proc = subprocess.Popen(cmd, shell=True, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    except OSError as e:
+        return {"code": -1, "output": f"could not start: {e}", "timed_out": False, "cancelled": False, "seconds": 0.0}
+    state = {"buf": "", "dropped": False}
+
+    def reader():
+        for chunk in iter(lambda: proc.stdout.read1(4096), b""):
+            buf = state["buf"] + chunk.decode("utf-8", "replace")
+            if len(buf) > keep:
+                buf, state["dropped"] = buf[-keep:], True
+            state["buf"] = buf
+            if on_output:
+                on_output(("[… earlier output dropped …]\n" if state["dropped"] else "") + buf)
+    th = threading.Thread(target=reader, daemon=True)
+    th.start()
+    timed_out = cancelled = False
+    while proc.poll() is None:
+        if cancel():
+            cancelled = True
+        elif time.time() - t0 > timeout:
+            timed_out = True
+        if cancelled or timed_out:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(proc.pid, sig)
+                except OSError:
+                    break
+                try:
+                    proc.wait(2)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            break
+        time.sleep(0.05)
+    th.join(2)
+    out = ("[… earlier output dropped …]\n" if state["dropped"] else "") + state["buf"]
+    return {"code": proc.returncode, "output": out, "timed_out": timed_out, "cancelled": cancelled,
+            "seconds": time.time() - t0}
+
+
+def trim_output(out: str, head=500, tail=3000) -> str:
+    out = out.strip()
+    if len(out) <= head + tail:
+        return out
+    return out[:head] + f"\n[… {len(out) - head - tail} chars omitted …]\n" + out[-tail:]
+
+
+def format_output_message(cmd, res) -> str:
+    st = "timed out" if res.get("timed_out") else f"exit {res.get('code')}"
+    return f"I ran `{cmd}` ({st}). Output:\n```\n{trim_output(res.get('output', '')) or '(no output)'}\n```"
 
 
 # ------------------------------------------------------------------ session
@@ -487,7 +646,7 @@ class Session:
     def repo_files(self):
         return repo_files(self.root)
 
-    def add_file(self, spec):
+    def add_file(self, spec, force=False):
         """Add a file (or 'file:10-200' line range) to the context. -> (ok, message). Never loads big files."""
         rel, rng = spec, None
         if m := re.match(r"^(.*):(\d+)-(\d+)$", spec):
@@ -495,8 +654,9 @@ class Session:
         p = self.safe(rel)
         if not p:
             return False, f"not found: {rel}"
-        if looks_binary(p):
-            return False, f"{rel} looks like a binary file - not added"
+        why = None if force else binary_reason(p)
+        if why:
+            return False, f"{rel} looks binary ({why}) - not added. If it really is text: /add -f {rel}"
         size = p.stat().st_size
         if rng:
             a, b = rng
@@ -527,10 +687,10 @@ class Session:
             if f in self.ranges:
                 a, b = self.ranges[f]
                 with p.open("r", errors="replace") as fh:
-                    return "".join(itertools.islice(fh, a - 1, b))
+                    return "".join(itertools.islice(fh, a - 1, b)).replace("\x00", "")
             with p.open("rb") as fh:
                 data = fh.read(limit + 1)
-            return data[:limit].decode("utf-8", "replace") + ("\n…[file truncated]" if len(data) > limit else "")
+            return decode_text(data[:limit]) + ("\n…[file truncated]" if len(data) > limit else "")
         except OSError:
             return ""
 
@@ -608,7 +768,13 @@ class Session:
         msgs = [{"role": "system", "content": self.system_message(ask)}]
         for role, content in self.history[-self.cfg["history_turns"] * 2:]:
             msgs.append({"role": role, "content": content})
-        msgs.append({"role": "user", "content": text})
+        imgs = getattr(self, "_images", None) or []
+        if imgs:     # images are sent with this turn only (never stored in history)
+            content = [{"type": "text", "text": text}] + [
+                {"type": "image_url", "image_url": {"url": f"data:{i['mime']};base64,{i['data']}"}} for i in imgs]
+        else:
+            content = text
+        msgs.append({"role": "user", "content": content})
         return msgs
 
     # -- network
@@ -699,10 +865,11 @@ class Session:
         return buf, (i, o, c)
 
     # -- the one public call
-    def turn(self, text, ask=False, on_delta=None, on_note=None):
+    def turn(self, text, ask=False, on_delta=None, on_note=None, images=None):
         """Blocking. Returns {"text", "edits", "usage"}. Run it in a thread."""
         note = on_note or (lambda s: None)
         self.cancel = False
+        self._images = images or []
         if self.cfg["auto_files"]:
             added = self.autoselect(text)
             if added:
@@ -735,11 +902,15 @@ class Session:
         self.total[1] += tout
         if self.cancel:
             note("stopped")
-            return {"text": strip_blocks(buf), "edits": [], "usage": self.last}
+            self._images = []
+            return {"text": strip_blocks(buf), "edits": [], "commands": [], "usage": self.last}
         edits = [] if ask else self.apply(buf)
+        commands = [] if ask else parse_commands(buf)
         collapsed = re.sub(r"<<<<<<< SEARCH\n.*?>>>>>>> REPLACE\n?", "[edit applied]\n", buf, flags=re.S)
-        self.history += [("user", text), ("assistant", collapsed[:700])]
-        return {"text": strip_blocks(buf), "edits": edits, "usage": self.last}
+        collapsed = re.sub(r"^RUN:\s*(.+)$", r"[proposed command: \1]", collapsed, flags=re.M)
+        self.history += [("user", text + (" [image attached]" if self._images else "")), ("assistant", collapsed[:700])]
+        self._images = []
+        return {"text": strip_blocks(buf), "edits": edits, "commands": commands, "usage": self.last}
 
     def apply(self, buf):
         results, undo = [], []
